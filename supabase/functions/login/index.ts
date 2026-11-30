@@ -56,11 +56,15 @@
 //     attempts / 15 min -> 429); only mismatches are recorded.
 //
 // POST /functions/v1/login  { action: 'reset-password', token, new_password }
-//   * Anonymous. Verifies the HMAC token + expiry (generic 400
-//     "Invalid or expired reset token." when malformed, expired, or
-//     tampered), updates the Auth password via the admin client, and
-//     clears profiles.must_change_password AND profiles.otp_expires_at.
-//     200 { ok: true }. New passwords must be at least 8 characters.
+//   * Anonymous. Verifies the HMAC token + expiry + CURRENT credential
+//     anchor (N2: single-use — a second use, or any use after the
+//     password changed by any path, fails with the same generic 400),
+//     updates the Auth password via the admin client, rotates the legacy
+//     bcrypt hash, and clears profiles.must_change_password AND
+//     profiles.otp_expires_at. 200 { ok: true }. New passwords must be at
+//     least 8 characters. Rate-limited per IP under purpose
+//     'reset-password' (5 failed token verifications / 15 min -> 429
+//     with { retry_after_ms }); only failed verifications consume budget.
 //
 // The flow itself lives in _shared/login_flow.ts (unit-testable without
 // importing this handler module). No request bodies, phones, passwords,
@@ -113,7 +117,7 @@ Deno.serve(async (req: Request) => {
 
     if (body.action === "reset-password") {
       code = "reset-password";
-      const result = await processResetPassword(service, body.token, body.new_password);
+      const result = await processResetPassword(service, body.token, body.new_password, getClientIp(req));
       await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
       return ok(req, result, 200);
     }

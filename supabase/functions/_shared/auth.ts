@@ -192,7 +192,7 @@ export const LOGIN_RATE_LIMIT_MAX = 5;
 export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
 /** Rate-limit purposes stored in login_attempts.purpose (one bucket per flow). */
-export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin" | "forgot-password" | "reissue-otp";
+export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin" | "forgot-password" | "reissue-otp" | "reset-password";
 
 /**
  * Client IP, least-spoofable first: cf-connecting-ip / x-real-ip are set

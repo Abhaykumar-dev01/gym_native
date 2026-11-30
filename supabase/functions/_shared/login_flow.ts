@@ -19,10 +19,15 @@
 // Owner-supplied passwords have otp_expires_at NULL and are unaffected.
 // Every successful password change (change-password AND reset-password)
 // clears BOTH must_change_password and otp_expires_at, via
-// clearForcedPasswordChange in auth.ts. The legacy bcrypt hash in
-// members.auth is NOT updated on a change — Supabase Auth is the
-// source of truth for sign-in.
+// clearForcedPasswordChange in auth.ts. N2: the same change also
+// rotates the legacy bcrypt hash in members.auth (and
+// service_providers.password_or_pin_hash for providers) — see
+// rotateLegacyPasswordHash below. The legacy hash is the anchor that
+// makes a reset token single-use: a token is bound to the credential
+// in force when it was issued, so it dies the moment the password
+// changes by any path (reset, change-password, or staff re-issue).
 
+import bcrypt from "bcryptjs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError } from "./http.ts";
 import {
@@ -166,6 +171,58 @@ export async function processLogin(
   };
 }
 
+/**
+ * Rotate the LEGACY bcrypt hash after a password change (N2 anchor).
+ * The Auth password was already updated via the admin API; this keeps
+ * the legacy hash in step so it never goes stale AND so outstanding
+ * reset tokens die (they are bound to the hash in force at issue time
+ * — see issuePasswordResetToken). Members: merge the new hash into
+ * members.auth (preserving failed_attempts/locked_until, then reset
+ * them exactly as staff re-issue does — a fresh credential clears a
+ * lockout). Providers: same for service_providers.password_or_pin_hash
+ * (a real column, not jsonb). Either id may be null (a member has no
+ * provider row and vice versa); a missing row is skipped silently —
+ * the anchor simply has nothing to bind to for that account. Throws
+ * ApiError 500 on a DB error (fail loud: a silently stale anchor
+ * would leave tokens valid).
+ */
+async function rotateLegacyPasswordHash(
+  service: SupabaseClient,
+  memberId: string | null,
+  providerId: string | null,
+  newPassword: string,
+): Promise<void> {
+  const password_hash = await bcrypt.hash(newPassword, 10);
+  if (memberId) {
+    const { data: member, error } = await service
+      .from("members")
+      .select("_id, auth")
+      .eq("_id", memberId)
+      .maybeSingle();
+    if (error) throw new ApiError(error.message, 500);
+    if (member) {
+      const auth = {
+        ...((member.auth ?? {}) as Record<string, unknown>),
+        password_hash,
+        failed_attempts: 0,
+        locked_until: null,
+      };
+      const { error: updErr } = await service
+        .from("members")
+        .update({ auth })
+        .eq("_id", memberId);
+      if (updErr) throw new ApiError(updErr.message, 500);
+    }
+  }
+  if (providerId) {
+    const { error: updErr } = await service
+      .from("service_providers")
+      .update({ password_or_pin_hash: password_hash, failed_attempts: 0, locked_until: null })
+      .eq("_id", providerId);
+    if (updErr) throw new ApiError(updErr.message, 500);
+  }
+}
+
 /** Change-password flow (exported for tests). Returns { ok: true }. */
 export async function processChangePassword(
   service: SupabaseClient,
@@ -180,6 +237,11 @@ export async function processChangePassword(
     password: newPassword,
   });
   if (error) throw new ApiError(error.message, 500);
+  // N2: rotate the legacy hash FIRST (so outstanding reset tokens die),
+  // then clear the forced-change markers. The caller is exempt from
+  // enforcement, so a failure here is retryable, not a lockout.
+  const profile = await getProfileByAuthUserId(service, authUserId);
+  await rotateLegacyPasswordHash(service, profile.member_id, profile.provider_id, newPassword);
   // H7/N1: the forced change is done — clear BOTH the flag and the OTP
   // expiry (best-effort, never throws; see clearForcedPasswordChange).
   await clearForcedPasswordChange(service, authUserId);
@@ -201,21 +263,28 @@ export async function processChangePassword(
 // the invoice key also rotates reset tokens).
 //
 // Token format: `<member_uuid>.<exp_unix>.<hmac_hex>` where
-//   hmac = HMAC-SHA-256(key, "pwd-reset:<member_uuid>.<exp_unix>").
+//   hmac = HMAC-SHA-256(key, "pwd-reset:<member_uuid>.<exp_unix>.<credential_anchor>").
 // The "pwd-reset:" domain prefix keeps a reset token from ever verifying
 // as an invoice link (or vice versa) even though they share a key.
-// TTL is 15 minutes (900 s). There is no server-side revocation list:
-// a token dies when it expires, but within its 15-min window it CAN
-// be replayed to set another password — the window is short and the
-// token is only ever returned to a caller who already proved phone +
-// DOB, so this matches the invoice-link risk model (same trade-off).
+// TTL is 15 minutes (900 s). N2 — SINGLE-USE via credential binding:
+// the anchor is the member's current bcrypt hash
+// (members.auth.password_hash, maintained on every password change —
+// registration, re-issue, change-password, reset-password). A token is
+// bound to the credential in force when it was issued, so it dies the
+// moment the password changes by ANY path: a second use after a
+// successful reset fails, a token outstanding when the member changes
+// their password fails, and a staff re-issue kills outstanding tokens
+// too. No token table, no new migration, no new secret: the anchor is
+// read from the member row at issue and at verify time. A member with
+// no stored hash anchors on "" (consistent at both ends; the first
+// password change that writes a hash invalidates such tokens, which
+// is the safe direction).
 //
-// Forgot-password is rate-limited per IP under purpose
-// 'forgot-password' (5 failed attempts / 15 min / IP, same bucket shape
-// as login): ONLY mismatches are recorded, so a legitimate member who
-// types their DOB right is never throttled. Unknown phone, wrong DOB,
-// and malformed DOB all return the SAME generic 400 — the caller never
-// learns which field was wrong, and no member row is confirmed to exist.
+// Reset-password is rate-limited per IP under purpose 'reset-password'
+// (5 failed attempts / 15 min, same bucket shape as forgot-password):
+// only failed TOKEN verifications are recorded, so a legitimate member
+// who mistypes their new password is never throttled. After the
+// limit, 429 with { retry_after_ms }, like the other actions.
 // ---------------------------------------------------------------------------
 
 /** Reset-token lifetime in seconds (15 minutes). */
@@ -225,26 +294,41 @@ export const RESET_TOKEN_TTL_SECONDS = 900;
 export const GENERIC_FORGOT_PASSWORD_ERROR =
   "No member matches that phone number and date of birth.";
 
-/** Issue a stateless password-reset token for a member id. */
+/** Issue a stateless password-reset token for a member id.
+ * N2: the token is bound to `credentialAnchor` — the member's current
+ * bcrypt hash (members.auth.password_hash, "" when none is stored).
+ * The anchor is NOT inside the token; it is mixed into the HMAC, so
+ * the token format is unchanged and the token dies when the credential
+ * changes. `ttlSeconds` is second so existing callers that pass a TTL
+ * keep working. */
 export async function issuePasswordResetToken(
   memberId: string,
   ttlSeconds: number = RESET_TOKEN_TTL_SECONDS,
+  credentialAnchor: string = "",
 ): Promise<string> {
   const key = getInvoiceSigningKey();
   if (!key) {
     throw new Error("No reset-token signing key configured (INVOICE_LINK_SECRET or ENCRYPTION_KEY).");
   }
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const sig = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}`);
+  const sig = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}.${credentialAnchor}`);
   return `${memberId}.${exp}.${sig}`;
 }
 
 /**
  * Verify a reset token. Returns the member id, or throws a generic
  * ApiError 400 for a malformed, expired, or tampered token (the
- * signature is compared with timingSafeEqual, never `===`).
+ * signature is compared with timingSafeEqual, never `===`). N2: the
+ * member row is re-read and the HMAC recomputed against the CURRENT
+ * credential anchor, so a token issued before a password change no
+ * longer verifies — a second use, or any use after the password
+ * changed by any path, fails with the same generic error as an
+ * expired/tampered token (the caller never learns why).
  */
-export async function verifyPasswordResetToken(tokenInput: unknown): Promise<string> {
+export async function verifyPasswordResetToken(
+  service: SupabaseClient,
+  tokenInput: unknown,
+): Promise<string> {
   const token = String(tokenInput ?? "").trim();
   const parts = token.split(".");
   if (parts.length !== 3) {
@@ -262,7 +346,23 @@ export async function verifyPasswordResetToken(tokenInput: unknown): Promise<str
   if (!key) {
     throw new ApiError("Invalid or expired reset token.", 400);
   }
-  const expected = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}`);
+  // N2 anchor: the member's current bcrypt hash. A missing member row
+  // (or a member with no stored hash) anchors on "" — consistent with
+  // issue time, and a later password change writes a hash, which kills
+  // such tokens. A missing row is itself a generic rejection.
+  const { data: member, error } = await service
+    .from("members")
+    .select("_id, auth")
+    .eq("_id", memberId)
+    .maybeSingle();
+  if (error) throw new ApiError(error.message, 500);
+  if (!member) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  const anchor = String(
+    ((member.auth ?? {}) as Record<string, unknown>).password_hash ?? "",
+  );
+  const expected = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}.${anchor}`);
   if (!(await timingSafeEqual(sig, expected))) {
     throw new ApiError("Invalid or expired reset token.", 400);
   }
@@ -307,13 +407,17 @@ export async function processForgotPassword(
   const phoneHash = await sha256Hex(phoneDigits);
   const { data: memberRow, error } = await service
     .from("members")
-    .select("_id, fitness_profile")
+    .select("_id, fitness_profile, auth")
     .eq("phone_hash", phoneHash)
     .maybeSingle();
   if (error) throw new ApiError(error.message, 500);
   if (!memberRow) await fail();
   // (fail() always throws, so memberRow is non-null from here on.)
-  const member = memberRow as { _id: unknown; fitness_profile?: Record<string, unknown> | null };
+  const member = memberRow as {
+    _id: unknown;
+    fitness_profile?: Record<string, unknown> | null;
+    auth?: Record<string, unknown> | null;
+  };
 
   // DOB: strict string compare on normalized YYYY-MM-DD against the
   // stored fitness_profile.date_of_birth. A malformed supplied DOB is
@@ -323,24 +427,55 @@ export async function processForgotPassword(
   const storedDob = ((member.fitness_profile ?? {}) as Record<string, unknown>).date_of_birth;
   if (typeof storedDob !== "string" || suppliedDob !== storedDob) await fail();
 
-  const resetToken = await issuePasswordResetToken(String(member._id));
+  // N2: bind the token to the member's CURRENT credential anchor so it
+  // dies when the password changes.
+  const anchor = String((member.auth ?? {}).password_hash ?? "");
+  const resetToken = await issuePasswordResetToken(
+    String(member._id),
+    RESET_TOKEN_TTL_SECONDS,
+    anchor,
+  );
   return { reset_token: resetToken, expires_in_seconds: RESET_TOKEN_TTL_SECONDS };
 }
 
 /**
  * Reset-password flow (exported for tests). POST { token, new_password }
- * -> 200 { ok: true }. Verifies the HMAC token + expiry, updates the
- * Auth password via the admin API, and clears must_change_password
- * AND otp_expires_at (same as change-password). New passwords must be
- * at least 8 chars. The Auth user is found via the profiles row for
- * the token's member id.
+ * -> 200 { ok: true }. N2: rate-limited per IP under purpose
+ * 'reset-password' (5 failed token verifications / 15 min -> 429 with
+ * { retry_after_ms }); only failed verifications are recorded, so a
+ * legitimate member who mistypes their new password is never
+ * throttled. Verifies the HMAC token + expiry + CURRENT credential
+ * anchor (single-use: a second use, or any use after the password
+ * changed, fails with the same generic 400), updates the Auth password
+ * via the admin API, rotates the legacy bcrypt hash (killing the
+ * token), and clears must_change_password AND otp_expires_at (same as
+ * change-password). New passwords must be at least 8 chars. The Auth
+ * user is found via the profiles row for the token's member id.
  */
 export async function processResetPassword(
   service: SupabaseClient,
   tokenInput: unknown,
   newPasswordInput: unknown,
+  ip: string,
 ): Promise<{ ok: boolean }> {
-  const memberId = await verifyPasswordResetToken(tokenInput);
+  // N2 rate limit: own 'reset-password' bucket, failures only.
+  const rate = await checkRateLimit(service, ip, "reset-password");
+  if (!rate.allowed) {
+    throw new ApiError(
+      "Too many password-reset attempts. Please try again in 15 minutes.",
+      429,
+      { retry_after_ms: rate.retryAfterMs },
+    );
+  }
+  // Only a failed TOKEN verification consumes budget (a short new
+  // password after a valid token does not).
+  let memberId: string;
+  try {
+    memberId = await verifyPasswordResetToken(service, tokenInput);
+  } catch (e) {
+    await recordRateLimitAttempt(service, ip, "reset-password");
+    throw e;
+  }
   const newPassword = String(newPasswordInput ?? "");
   if (newPassword.length < 8) {
     throw new ApiError("New password must be at least 8 characters.", 400);
@@ -351,12 +486,18 @@ export async function processResetPassword(
     .eq("member_id", memberId)
     .maybeSingle();
   if (error) throw new ApiError(error.message, 500);
-  if (!profile) throw new ApiError("Invalid or expired reset token.", 400);
+  if (!profile) {
+    await recordRateLimitAttempt(service, ip, "reset-password");
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
   const authUserId = String(profile.id);
   const { error: updErr } = await service.auth.admin.updateUserById(authUserId, {
     password: newPassword,
   });
   if (updErr) throw new ApiError(updErr.message, 500);
+  // N2: rotate the legacy hash FIRST (this is what kills the token),
+  // then clear the forced-change markers.
+  await rotateLegacyPasswordHash(service, memberId, null, newPassword);
   // The reset is the forced change — clear BOTH the flag and the OTP
   // expiry (best-effort, never throws; see clearForcedPasswordChange).
   await clearForcedPasswordChange(service, authUserId);

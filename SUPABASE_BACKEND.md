@@ -84,7 +84,7 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | Old Express route | New endpoint | Notes |
 |---|---|---|
 | `GET /api/health` | *(none)* | No equivalent. Check the project in the Supabase dashboard, or call `q_all_branches`. |
-| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. Forgot password: `{action:'forgot-password', phone, date_of_birth}` → `{reset_token, expires_in_seconds: 900}`; reset: `{action:'reset-password', token, new_password}`. |
+| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. Forgot password: `{action:'forgot-password', phone, date_of_birth}` → `{reset_token, expires_in_seconds: 900}`; reset: `{action:'reset-password', token, new_password}`. N2: the reset token is single-use (bound to the member's current bcrypt hash — it dies when the password changes) and reset-password is rate-limited (5 failed verifications / 15 min / IP). |
 | `GET /api/auth/me` | `supabase.auth.getUser()` + `profiles` row | Frontend `normalizeUser()` reads role from `app_metadata`. |
 | `POST /api/auth/logout` | `supabase.auth.signOut()` | No cookies any more. |
 | `POST /api/query {code}` | `POST /rest/v1/rpc/<q_name>` | See CQRS table below. |
@@ -303,8 +303,13 @@ the caps to 8 GB / 250 GB egress.
 19. **Forgot password is phone + date of birth** (no email):
     `members.fitness_profile.date_of_birth` ("YYYY-MM-DD") is the
     recovery credential; the reset token is a stateless 15-minute HMAC
-    (same signing key as invoice links, `pwd-reset:` domain prefix,
-    replayable within its window). Every dashboard's last panel has a
+    (same signing key as invoice links, `pwd-reset:` domain prefix).
+    N2: the token is SINGLE-USE — it is bound to the member's current
+    bcrypt hash (`members.auth.password_hash`), so it dies the moment
+    the password changes by any path (reset, change-password, or staff
+    re-issue); every password change rotates the legacy hash. The
+    reset-password action is rate-limited (5 failed verifications /
+    15 min / IP, purpose `reset-password`). Every dashboard's last panel has a
     Sign out button (owner memberships, staff notices, member profile)
     wired to `PulseFit.signOut()` + redirect to `./index.html`.
 20. **DOB lives in `fitness_profile`** (jsonb, no migration);

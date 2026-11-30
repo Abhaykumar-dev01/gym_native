@@ -61,10 +61,14 @@ const DOB = "1998-05-14";
 
 async function forgotFixture(): Promise<FakeClient> {
   const phoneHash = await sha256Hex(PHONE);
+  // N2: the fixture member carries a real bcrypt hash (plaintext
+  // "OldPass123!") — the reset-token anchor. Tokens are bound to it.
+  const memberPasswordHash = await bcrypt.hash("OldPass123!", 10);
   return new FakeClient({
     members: [{
       _id: MEMBER_ID,
       phone_hash: phoneHash,
+      auth: { password_hash: memberPasswordHash, failed_attempts: 0, locked_until: null },
       fitness_profile: { goal: "Strength & Conditioning", height_cm: 168, weight_kg: 62, date_of_birth: DOB },
     }],
     profiles: [{
@@ -288,7 +292,7 @@ Deno.test("forgot-password: correct phone + DOB issues a token that verifies", a
   const result = await processForgotPassword(service, "98765 43210", DOB, IP);
   assertEquals(result.expires_in_seconds, RESET_TOKEN_TTL_SECONDS);
   assertEquals(result.expires_in_seconds, 900);
-  assertEquals(await verifyPasswordResetToken(result.reset_token), MEMBER_ID);
+  assertEquals(await verifyPasswordResetToken(service, result.reset_token), MEMBER_ID);
   // A correct request records NO rate-limit row.
   assertEquals(db.table("login_attempts").length, 0);
 });
@@ -337,15 +341,23 @@ Deno.test("reset-password: valid token updates the password and clears must_chan
   const db = await forgotFixture();
   const service = db as unknown as SupabaseClient;
   const { reset_token } = await processForgotPassword(service, PHONE, DOB, IP);
-  assertEquals(await processResetPassword(service, reset_token, "NewPass123!"), { ok: true });
+  assertEquals(await processResetPassword(service, reset_token, "NewPass123!", IP), { ok: true });
   assertEquals(db.adminCalls.length, 1);
   assertEquals(db.adminCalls[0].id, AUTH_USER_ID);
   assertEquals(db.adminCalls[0].attrs.password, "NewPass123!");
   assertEquals(db.table("profiles")[0].must_change_password, false);
   // N1: the reset also clears the OTP expiry (both markers, not just the flag).
   assertEquals(db.table("profiles")[0].otp_expires_at, null);
+  // N2: the reset also rotates the legacy bcrypt hash (the anchor) —
+  // the new password verifies, the old one does not.
+  const memberAuth = db.table("members")[0].auth as Record<string, unknown>;
+  assertEquals(await verifyPassword("NewPass123!", memberAuth.password_hash as string), true);
+  assertEquals(await verifyPassword("OldPass123!", memberAuth.password_hash as string), false);
+  // A short new password is rejected — with a FRESH token, since the
+  // first reset already consumed (killed) the token above.
+  const { reset_token: fresh } = await processForgotPassword(service, PHONE, DOB, IP);
   await assertRejects(
-    () => processResetPassword(service, reset_token, "short"),
+    () => processResetPassword(service, fresh, "short", IP),
     ApiError,
     "at least 8 characters",
   );
@@ -354,32 +366,38 @@ Deno.test("reset-password: valid token updates the password and clears must_chan
 Deno.test("reset-password: expired, tampered, and malformed tokens are rejected", async () => {
   const db = await forgotFixture();
   const service = db as unknown as SupabaseClient;
-  // Expired: issued with a negative TTL.
+  // Expired: issued with a negative TTL (expiry fires before the anchor
+  // is even read, so the anchor is irrelevant here).
   const expired = await issuePasswordResetToken(MEMBER_ID, -60);
   await assertRejects(
-    () => processResetPassword(service, expired, "NewPass123!"),
+    () => processResetPassword(service, expired, "NewPass123!", IP),
     ApiError,
     "Invalid or expired reset token.",
   );
-  // Tampered: flip one hex char of a valid token's signature.
-  const valid = await issuePasswordResetToken(MEMBER_ID);
+  // Tampered: a real token from the forgot flow (correct anchor), then
+  // flip one hex char of its signature.
+  const { reset_token: valid } = await processForgotPassword(service, PHONE, DOB, IP);
   const parts = valid.split(".");
   const tamperedSig = (parts[2][0] === "a" ? "b" : "a") + parts[2].slice(1);
   await assertRejects(
-    () => processResetPassword(service, `${parts[0]}.${parts[1]}.${tamperedSig}`, "NewPass123!"),
+    () => processResetPassword(service, `${parts[0]}.${parts[1]}.${tamperedSig}`, "NewPass123!", IP),
     ApiError,
     "Invalid or expired reset token.",
   );
   // Tampered member id inside the token also breaks the signature.
   await assertRejects(
-    () => processResetPassword(service, `00000000-0000-4000-8000-000000000000.${parts[1]}.${parts[2]}`, "NewPass123!"),
+    () => processResetPassword(service, `00000000-0000-4000-8000-000000000000.${parts[1]}.${parts[2]}`, "NewPass123!", IP),
     ApiError,
     "Invalid or expired reset token.",
   );
-  // Malformed tokens.
-  for (const bad of ["garbage", "", "a.b", `${MEMBER_ID}.not-a-number.${"0".repeat(64)}`]) {
+  // Malformed tokens. Each uses its own IP: failed verifications
+  // consume the reset-password budget (5 / 15 min), so reusing one IP
+  // for all four would trip the limiter instead of the token check
+  // (that behaviour has its own test below).
+  const malformed = ["garbage", "", "a.b", `${MEMBER_ID}.not-a-number.${"0".repeat(64)}`];
+  for (let i = 0; i < malformed.length; i++) {
     await assertRejects(
-      () => processResetPassword(service, bad, "NewPass123!"),
+      () => processResetPassword(service, malformed[i], "NewPass123!", `203.0.113.${100 + i}`),
       ApiError,
       "Invalid or expired reset token.",
     );
@@ -392,11 +410,128 @@ Deno.test("reset-password: token for a member with no profiles row is rejected g
   const service = db as unknown as SupabaseClient;
   const token = await issuePasswordResetToken(MEMBER_ID);
   await assertRejects(
-    () => processResetPassword(service, token, "NewPass123!"),
+    () => processResetPassword(service, token, "NewPass123!", IP),
     ApiError,
     "Invalid or expired reset token.",
   );
   assertEquals(db.adminCalls.length, 0);
+});
+
+// --- N2: single-use reset tokens (credential-bound) ---
+
+Deno.test("reset-password (N2): token works once, second use fails with the generic error", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  const { reset_token } = await processForgotPassword(service, PHONE, DOB, IP);
+  assertEquals(await processResetPassword(service, reset_token, "NewPass123!", IP), { ok: true });
+  // Second use of the SAME token: the reset rotated the bcrypt anchor,
+  // so the token no longer verifies — same generic error as expiry.
+  await assertRejects(
+    () => processResetPassword(service, reset_token, "AnotherPass1!", IP),
+    ApiError,
+    "Invalid or expired reset token.",
+  );
+  // No second admin password update happened.
+  assertEquals(db.adminCalls.length, 1);
+});
+
+Deno.test("reset-password (N2): token dies when the password changes via change-password", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  const { reset_token } = await processForgotPassword(service, PHONE, DOB, IP);
+  assertEquals(await processChangePassword(service, AUTH_USER_ID, "ChangedPass1!"), { ok: true });
+  await assertRejects(
+    () => processResetPassword(service, reset_token, "NewPass123!", IP),
+    ApiError,
+    "Invalid or expired reset token.",
+  );
+  // Only the change-password admin call happened.
+  assertEquals(db.adminCalls.length, 1);
+});
+
+Deno.test("reset-password (N2): token dies after a staff re-issue", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  const { reset_token } = await processForgotPassword(service, PHONE, DOB, IP);
+  const reissued = await reissueMemberOtp(service, MEMBER_ID, IP);
+  assertEquals(reissued.ok, true);
+  // Re-issue rotated the anchor, so the outstanding token is dead.
+  await assertRejects(
+    () => processResetPassword(service, reset_token, "NewPass123!", IP),
+    ApiError,
+    "Invalid or expired reset token.",
+  );
+  // Only the re-issue admin call happened.
+  assertEquals(db.adminCalls.length, 1);
+});
+
+Deno.test("change-password (N2): rotates members.auth.password_hash", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  assertEquals(await processChangePassword(service, AUTH_USER_ID, "ChangedPass1!"), { ok: true });
+  const memberAuth = db.table("members")[0].auth as Record<string, unknown>;
+  assertEquals(await verifyPassword("ChangedPass1!", memberAuth.password_hash as string), true);
+  assertEquals(await verifyPassword("OldPass123!", memberAuth.password_hash as string), false);
+});
+
+Deno.test("change-password (N2): provider rotates service_providers.password_or_pin_hash", async () => {
+  const PROVIDER_ID = "55555555-5555-4555-8555-555555555555";
+  const oldHash = await bcrypt.hash("StaffOld1!", 10);
+  const db = new FakeClient({
+    service_providers: [{
+      _id: PROVIDER_ID,
+      password_or_pin_hash: oldHash,
+      failed_attempts: 2,
+      locked_until: null,
+    }],
+    profiles: [{
+      id: AUTH_USER_ID,
+      role: "staff",
+      permissions: {},
+      member_id: null,
+      provider_id: PROVIDER_ID,
+      branch_ids: [],
+      must_change_password: false,
+      otp_expires_at: null,
+    }],
+  });
+  const service = db as unknown as SupabaseClient;
+  assertEquals(await processChangePassword(service, AUTH_USER_ID, "StaffNew1!"), { ok: true });
+  const row = db.table("service_providers")[0];
+  assertEquals(await verifyPassword("StaffNew1!", row.password_or_pin_hash as string), true);
+  assertEquals(await verifyPassword("StaffOld1!", row.password_or_pin_hash as string), false);
+  assertEquals(row.failed_attempts, 0);
+});
+
+Deno.test("reset-password (N2): 5 failed verifications -> 429; success consumes no budget", async () => {
+  const db = await forgotFixture();
+  db.store.login_attempts = [1, 2, 3, 4, 5].map(() => attemptRow(IP, "reset-password", 60_000));
+  const service = db as unknown as SupabaseClient;
+  let err: unknown;
+  try {
+    await processResetPassword(service, "garbage", "NewPass123!", IP);
+  } catch (e) {
+    err = e;
+  }
+  assertEquals((err as ApiError).statusCode, 429);
+  assertMatch((err as ApiError).message, /Too many password-reset attempts/);
+  // A 429 itself is never recorded.
+  assertEquals(db.table("login_attempts").length, 5);
+
+  // Fresh fixture: one failed verification records exactly one row;
+  // a successful reset records none.
+  const db2 = await forgotFixture();
+  const service2 = db2 as unknown as SupabaseClient;
+  await assertRejects(
+    () => processResetPassword(service2, "garbage", "NewPass123!", IP),
+    ApiError,
+    "Invalid or expired reset token.",
+  );
+  assertEquals(db2.table("login_attempts").length, 1);
+  assertEquals(db2.table("login_attempts")[0].purpose, "reset-password");
+  const { reset_token } = await processForgotPassword(service2, PHONE, DOB, IP);
+  assertEquals(await processResetPassword(service2, reset_token, "NewPass123!", IP), { ok: true });
+  assertEquals(db2.table("login_attempts").length, 1);
 });
 
 // --- N1: registration-OTP expiry (TTL + persistence) ---
