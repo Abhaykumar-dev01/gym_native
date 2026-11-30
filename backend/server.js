@@ -9,6 +9,21 @@ const helmet = require('helmet');
 const mongoSanitize = require('express-mongo-sanitize');
 const cron = require('node-cron');
 const { MongoClient, ObjectId, Decimal128 } = require('mongodb');
+const rateLimit = require('express-rate-limit');
+
+// Brute-force guard for the login endpoint only (5 attempts per 15 minutes per IP).
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  // The app is not behind a trusted proxy; disable the trust-proxy validation.
+  validate: { trustProxy: false },
+  message: { error: 'Too many login attempts. Please try again in 15 minutes.' }
+});
+
+// QR tokens carry an expiry (Unix seconds). Default 10 minutes; override with QR_TOKEN_TTL_SECONDS.
+const QR_TOKEN_TTL_SECONDS = parseInt(process.env.QR_TOKEN_TTL_SECONDS || '600', 10) || 600;
 
 // Declarative whitelist of read-only query codes -> RBAC rules + service handlers
 const QUERY_REGISTRY = {
@@ -613,11 +628,11 @@ class GymOperationsService {
       plan = { _id: planRes.insertedId };
     }
 
-    // 3. Seed Owner / Staff Account (owner@gym.com / Admin@123)
+    // 3. Seed Owner / Staff Account (owner@gym.com; password from SEED_OWNER_PASSWORD)
     const ownerHash = this.crypto.hash('owner@gym.com');
     let staff = await db.collection('service_providers').findOne({ email_hash: ownerHash });
     if (!staff) {
-      const staffHash = await bcrypt.hash('Admin@123', 10);
+      const staffHash = await bcrypt.hash(process.env.SEED_OWNER_PASSWORD, 10);
       const staffRes = await db.collection('service_providers').insertOne({
         provider_code: 'STF-1001',
         name: 'Rohan Sharma',
@@ -641,11 +656,11 @@ class GymOperationsService {
       staff = { _id: staffRes.insertedId };
     }
 
-    // 4. Seed Dedicated Kiosk Account (kiosk@gym.com / Kiosk@123)
+    // 4. Seed Dedicated Kiosk Account (kiosk@gym.com; password from SEED_KIOSK_PASSWORD)
     const kioskHash = this.crypto.hash('kiosk@gym.com');
     let kioskStaff = await db.collection('service_providers').findOne({ email_hash: kioskHash });
     if (!kioskStaff) {
-      const kioskPassHash = await bcrypt.hash('Kiosk@123', 10);
+      const kioskPassHash = await bcrypt.hash(process.env.SEED_KIOSK_PASSWORD, 10);
       const kioskRes = await db.collection('service_providers').insertOne({
         provider_code: 'STF-1002',
         name: 'Front Desk Kiosk',
@@ -1408,8 +1423,9 @@ async createMemberWithMembership(data) {
     const password_hash = await bcrypt.hash(data.password, 10);
     const profile = data.fitness_profile || {};
 
+    const memberCode = 'MEM-' + Date.now().toString().slice(-6);
     const memberRes = await db.collection('members').insertOne({
-      member_code: 'MEM-' + Date.now().toString().slice(-6),
+      member_code: memberCode,
       full_name: data.full_name,
       email_encrypted: this.crypto.encrypt(data.email),
       email_hash: this.crypto.hash(data.email),
@@ -1445,8 +1461,9 @@ async createMemberWithMembership(data) {
     const tax = +(subtotal * 0.18).toFixed(2);
     const total = +(subtotal + tax).toFixed(2);
 
-    await db.collection('invoices').insertOne({
-      invoice_number: 'INV-' + Date.now(),
+    const invoiceNumber = 'INV-' + Date.now();
+    const invoiceRes = await db.collection('invoices').insertOne({
+      invoice_number: invoiceNumber,
       member_id: memberRes.insertedId,
       membership_id: membershipRes.insertedId,
       issued_at: now,
@@ -1467,7 +1484,87 @@ async createMemberWithMembership(data) {
       ]
     });
 
-    return { member_id: memberRes.insertedId, membership_id: membershipRes.insertedId };
+    // Registration confirmation on WhatsApp. A wa.me link can only prefill
+    // text, never attach a file, so the invoice is delivered as a link in the
+    // message (GET /api/invoices/:invoiceId/view). The password below is the
+    // one staff just set at registration: treat it as a temporary password
+    // the member should change on first login.
+    const fmtDate = (d) => new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+    const phoneDigits = String(data.phone || '').replace(/\D/g, '');
+    const waDigits = phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits;
+    const publicBaseUrl = (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, '');
+    const invoiceUrl = publicBaseUrl + '/api/invoices/' + invoiceRes.insertedId + '/view';
+    const whatsappMessage = [
+      `Welcome to PulseFit, ${data.full_name}! Your membership is active.`,
+      '',
+      `Member code: ${memberCode}`,
+      `Plan: ${plan.name} (${fmtDate(now)} to ${fmtDate(expiryDate)})`,
+      `Fee paid: \u20B9${total.toFixed(2)} (${data.payment_mode || 'UPI'}) - Invoice ${invoiceNumber}`,
+      `Branch: ${branch.name}`,
+      '',
+      'Your login:',
+      `Email: ${data.email}`,
+      `Password: ${data.password}`,
+      'Please change this temporary password after your first login.',
+      '',
+      `Your invoice: ${invoiceUrl}`
+    ].join('\n');
+
+    return {
+      member_id: memberRes.insertedId,
+      membership_id: membershipRes.insertedId,
+      invoice_id: invoiceRes.insertedId,
+      invoice_number: invoiceNumber,
+      total_amount: total,
+      member_code: memberCode,
+      plan_name: plan.name,
+      branch_name: branch.name,
+      start_date: now,
+      expiry_date: expiryDate,
+      whatsapp: {
+        url: 'https://wa.me/' + waDigits + '?text=' + encodeURIComponent(whatsappMessage),
+        message: whatsappMessage
+      }
+    };
+  }
+
+  async getInvoiceForView(invoiceIdStr) {
+    const db = this.dbManager.getDB();
+    if (!ObjectId.isValid(invoiceIdStr)) throw new Error('Invalid invoice id.');
+    const invoice = await db.collection('invoices').findOne({ _id: new ObjectId(invoiceIdStr) });
+    if (!invoice) throw new Error('Invoice not found.');
+
+    const [member, membership] = await Promise.all([
+      db.collection('members').findOne({ _id: invoice.member_id }),
+      db.collection('memberships').findOne({ _id: invoice.membership_id })
+    ]);
+    const plan = membership
+      ? await db.collection('membership_plans').findOne({ _id: membership.plan_id })
+      : null;
+    const branch = membership
+      ? await db.collection('gym_branches').findOne({ _id: membership.home_branch_id })
+      : null;
+
+    return {
+      invoice_number: invoice.invoice_number,
+      issued_at: invoice.issued_at,
+      paid_at: invoice.paid_at,
+      payment_mode: invoice.payment_mode,
+      status: invoice.status,
+      subtotal: invoice.subtotal ? parseFloat(invoice.subtotal.toString()) : 0,
+      tax_amount: invoice.tax_amount ? parseFloat(invoice.tax_amount.toString()) : 0,
+      total_amount: invoice.total_amount ? parseFloat(invoice.total_amount.toString()) : 0,
+      line_items: (invoice.line_items || []).map((item) => ({
+        description: item.description,
+        quantity: item.quantity,
+        unit_price: item.unit_price ? parseFloat(item.unit_price.toString()) : 0,
+        amount: item.amount ? parseFloat(item.amount.toString()) : 0
+      })),
+      member_name: member ? member.full_name : 'Member',
+      member_code: member ? member.member_code : '',
+      plan_name: plan ? plan.name : '',
+      branch_name: branch ? branch.name : ''
+    };
   }
     async renewMemberSubscription(data) {
     const db = this.dbManager.getDB();
@@ -1624,9 +1721,14 @@ async createMemberWithMembership(data) {
 
 
   generateBranchQrPayload(branchIdStr, activityType = 'qr_checkin') {
+    // Tokens expire (default 10 minutes) so a photo of the club QR cannot be
+    // replayed from home later. The kiosk display re-fetches a fresh token.
+    const iat = Math.floor(Date.now() / 1000);
     const raw = JSON.stringify({
       branch_id: String(branchIdStr),
       activity_type: activityType,
+      iat,
+      exp: iat + QR_TOKEN_TTL_SECONDS,
       sig: this.crypto.hash(`PULSEFIT_QR:${branchIdStr}`)
     });
     return JSON.stringify({
@@ -1654,8 +1756,36 @@ async createMemberWithMembership(data) {
       throw new Error('QR signature mismatch: Unauthorized club QR.');
     }
 
+    // Tokens without an expiry (e.g. old printed codes) are treated as expired:
+    // a QR that never expires can be photographed and replayed from anywhere.
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (typeof decrypted.exp !== 'number' || nowSeconds > decrypted.exp) {
+      throw new Error('QR code expired. Please scan the current code at the entrance.');
+    }
+
     const branch = await db.collection('gym_branches').findOne({ _id: new ObjectId(decrypted.branch_id) });
     if (!branch) throw new Error('Club branch not found.');
+
+    // Same-day duplicate guard (mirrors kioskFastCheckIn): one QR check-in
+    // per member per day, so repeated scans do not inflate attendance.
+    const member = await db.collection('members').findOne({ _id: mId });
+    if (!member) throw new Error('Member not found.');
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const existingToday = await db.collection('gym_usage_logs').findOne({
+      member_id: mId,
+      checkin_at: { $gte: startOfToday }
+    });
+
+    if (existingToday) {
+      return {
+        already_checked_in: true,
+        member_name: member.full_name,
+        member_code: member.member_code,
+        checkin_at: existingToday.checkin_at
+      };
+    }
 
     return this.recordAttendance({
       memberId: mId,
@@ -2427,6 +2557,16 @@ class GymPlatformServer {
       throw new Error('[FATAL] ENCRYPTION_KEY must be set in .env and be an exact 32-byte string.');
     }
 
+    const seedOwnerPassword = process.env.SEED_OWNER_PASSWORD;
+    if (!seedOwnerPassword || seedOwnerPassword.length < 8) {
+      throw new Error('[FATAL] SEED_OWNER_PASSWORD must be set in .env and be at least 8 characters.');
+    }
+
+    const seedKioskPassword = process.env.SEED_KIOSK_PASSWORD;
+    if (!seedKioskPassword || seedKioskPassword.length < 8) {
+      throw new Error('[FATAL] SEED_KIOSK_PASSWORD must be set in .env and be at least 8 characters.');
+    }
+
     this.port = process.env.PORT || 3000;
     this.app = express();
 
@@ -2474,7 +2614,7 @@ class GymPlatformServer {
     });
 
     // Authentication & Session Routes
-    this.app.post('/api/auth/login', async (req, res) => {
+    this.app.post('/api/auth/login', loginLimiter, async (req, res) => {
       try {
         const { email, password, userType } = req.body;
         const { token, user } = await this.authService.login(email, password, userType);
@@ -2603,8 +2743,15 @@ class GymPlatformServer {
       }
     });
 
-    // Database Seed Route
+    // Database Seed Route (gated by a shared SEED_TOKEN; never left open)
     this.app.post('/api/seed', async (req, res) => {
+      const seedToken = process.env.SEED_TOKEN;
+      if (!seedToken) {
+        return res.status(403).json({ error: 'Seeding disabled: SEED_TOKEN is not set.' });
+      }
+      if (req.headers['x-seed-token'] !== seedToken) {
+        return res.status(403).json({ error: 'Invalid seed token.' });
+      }
       try {
         const result = await this.gymService.seedInitialData();
         res.status(201).json({ message: 'Seed verified/completed', ...result });
@@ -2722,6 +2869,25 @@ class GymPlatformServer {
         res.json({ qr_json: payload });
       } catch (err) {
         res.status(400).json({ error: err.message });
+      }
+    });
+
+    // Public printable invoice page. Linked from the WhatsApp registration
+    // message: a wa.me link cannot attach a file, so the link IS the invoice.
+    // The id is an unguessable ObjectId; the page carries no credentials.
+    this.app.get('/api/invoices/:invoiceId/view', async (req, res) => {
+      try {
+        const data = await this.gymService.getInvoiceForView(req.params.invoiceId);
+        const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const fmtDate = (d) => (d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '-');
+        const rows = data.line_items
+          .map((item) => `<tr><td>${esc(item.description)}</td><td>${item.quantity}</td><td>\u20B9${item.unit_price.toFixed(2)}</td><td>\u20B9${item.amount.toFixed(2)}</td></tr>`)
+          .join('');
+        res.type('html').send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Invoice ${esc(data.invoice_number)} - PulseFit</title><style>body{font-family:system-ui,sans-serif;max-width:640px;margin:32px auto;padding:0 16px;color:#111}h1{font-size:22px}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#f3f3f3}.totals{text-align:right;line-height:1.7}@media print{button{display:none}}</style></head>
+<body><h1>PulseFit - Invoice ${esc(data.invoice_number)}</h1><p><strong>${esc(data.member_name)}</strong>${data.member_code ? ' (' + esc(data.member_code) + ')' : ''}<br>${esc(data.branch_name)}<br>${esc(data.plan_name)}</p><p>Issued: ${fmtDate(data.issued_at)}<br>Paid: ${fmtDate(data.paid_at)} (${esc(data.payment_mode)})<br>Status: ${esc(data.status)}</p><table><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr>${rows}</table><p class="totals">Subtotal: \u20B9${data.subtotal.toFixed(2)}<br>GST (18%): \u20B9${data.tax_amount.toFixed(2)}<br><strong>Total: \u20B9${data.total_amount.toFixed(2)}</strong></p><button onclick="window.print()">Print / Save as PDF</button></body></html>`);
+      } catch (err) {
+        res.status(404).send('Invoice not found.');
       }
     });
 

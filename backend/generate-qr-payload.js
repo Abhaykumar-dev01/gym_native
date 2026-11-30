@@ -39,9 +39,15 @@ async function generateAttendanceQrPng() {
     .update(`PULSEFIT_QR:${branchId}`)
     .digest('hex');
 
+  // Tokens expire (default 10 minutes) so a printed QR cannot be replayed
+  // forever. The kiosk display re-fetches a fresh token every few minutes.
+  const qrTtlSeconds = parseInt(process.env.QR_TOKEN_TTL_SECONDS || '600', 10) || 600;
+  const iat = Math.floor(Date.now() / 1000);
   const rawPayload = JSON.stringify({
     branch_id: branchId,
     activity_type: 'qr_checkin',
+    iat,
+    exp: iat + qrTtlSeconds,
     sig
   });
 
@@ -67,6 +73,8 @@ async function generateAttendanceQrPng() {
   console.log('\nBranch:', branchName);
   console.log('Branch ID:', branchId);
   console.log('Saved QR PNG:', outputPath);
+  console.log('Token valid until:', new Date((iat + qrTtlSeconds) * 1000).toISOString());
+  console.log('WARNING: this printed QR expires in', qrTtlSeconds, 'seconds. Use the kiosk display, which rotates the code automatically.');
   console.log('Encoded JSON:', qrJson, '\n');
 }
 

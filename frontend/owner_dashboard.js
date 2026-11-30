@@ -1036,9 +1036,24 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         const params = Object.fromEntries(fd.entries());
 
         try {
-          await this.apiCommand('CMD_ADD_MEMBER', params);
+          const result = await this.apiCommand('CMD_ADD_MEMBER', params);
           this.closeModal();
           await this.loadAllMetrics();
+          // Registration confirmation on WhatsApp: open the prefilled chat in
+          // the same submit handler (a user gesture, so it is not blocked).
+          // If the popup is blocked, the modal below carries the link.
+          if (result && result.whatsapp && result.whatsapp.url) {
+            window.open(result.whatsapp.url, '_blank');
+            this.openModal(
+              'Member registered — send the confirmation',
+              '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the welcome message and invoice link for <strong>' +
+                this.escapeHtml(result.member_code || '') +
+                '</strong>. If it did not open, tap below.</p>' +
+                '<a href="' +
+                this.escapeHtml(result.whatsapp.url) +
+                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+            );
+          }
         } catch (err) {
           errBox.textContent = err.message;
           errBox.style.display = 'block';

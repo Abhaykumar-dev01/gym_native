@@ -42,6 +42,7 @@
       this.setupEyeToggle();
       this.bindAllEvents();
       await this.loadLiveSummary();
+      this.startQrRotation();
     }
 
     async loadLiveSummary() {
@@ -57,6 +58,40 @@
       } catch (err) {
         console.error('[Kiosk] Live summary error:', err);
       }
+    }
+
+    // Rotating entrance QR: the kiosk display fetches a fresh signed token
+    // every 4 minutes (tokens expire after 10). If the fetch fails, the QR
+    // section stays hidden and the keypad keeps working.
+    async refreshQrCode() {
+      const section = document.getElementById('kiosk-qr-section');
+      const target = document.getElementById('kiosk-qr-code');
+      if (!section || !target || !this.kioskData?.branch?._id) return;
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/branches/${this.kioskData.branch._id}/qr-payload`,
+          { credentials: 'include' }
+        );
+        if (!res.ok) throw new Error('QR payload fetch failed');
+        const data = await res.json();
+        if (!data.qr_json || typeof QRCode === 'undefined') return;
+        target.innerHTML = '';
+        new QRCode(target, {
+          text: data.qr_json,
+          width: 180,
+          height: 180,
+          correctLevel: QRCode.CorrectLevel.M
+        });
+        section.style.display = '';
+      } catch (err) {
+        console.error('[Kiosk] QR refresh failed:', err);
+        section.style.display = 'none';
+      }
+    }
+
+    startQrRotation() {
+      this.refreshQrCode();
+      setInterval(() => this.refreshQrCode(), 4 * 60 * 1000);
     }
 
     getIdDisplay() {
