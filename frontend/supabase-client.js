@@ -267,6 +267,12 @@
       var httpErr = new Error((data && (data.message || data.error)) || 'Request failed (' + res.status + ')');
       httpErr.status = res.status;
       httpErr.details = data;
+      // N1: surface a machine-readable error code (e.g.
+      // 'password_change_required', 'otp_expired') on the thrown
+      // error itself, so callers can branch on it without digging
+      // into details. command()/query() re-throw this same error
+      // object, so the code stays reachable from any failed call.
+      if (data && typeof data.code === 'string') httpErr.code = data.code;
       throw httpErr;
     }
     return data;
@@ -437,12 +443,27 @@
     return res;
   }
 
+  // N1: true when a failed api()/command() call was rejected because
+  // the caller still has must_change_password set (403 with
+  // code 'password_change_required' in the error body). The code is
+  // attached to the thrown error by api() (err.code) and also lives
+  // on err.details.code; check both so callers never depend on which
+  // one they got. login.js and the dashboard inits use this to route
+  // to the change-password screen instead of a dashboard.
+  function isPasswordChangeRequired(err) {
+    if (!err) return false;
+    if (err.code === 'password_change_required') return true;
+    return !!(err.details && err.details.code === 'password_change_required');
+  }
+
   // H7: fetch the signed-in user's own profiles row (the own-row SELECT
   // policy permits this; no other member's row is readable). Returns
   // {must_change_password, ...} or null when there is no session, no
-  // row, or the read fails. Never throws — callers treat "unknown" as
-  // "no forced change" so a profiles-read outage cannot lock every
-  // dashboard out (the login flow itself already enforces the flag).
+  // row, or the read fails. Never throws — except for a
+  // password_change_required 403, which is re-thrown (see below):
+  // callers treat "unknown" as "no forced change" so a profiles-read
+  // outage cannot lock every dashboard out (the login flow itself
+  // already enforces the flag).
   async function fetchProfile() {
     try {
       var session = await getSession();
@@ -455,6 +476,11 @@
       if (Array.isArray(rows) && rows.length > 0) return rows[0];
       return null;
     } catch (e) {
+      // N1: never swallow the forced-change enforcement signal. A
+      // 403 password_change_required here means the flag was set
+      // after this session started; the caller must route to the
+      // change-password screen, not treat it as "no forced change".
+      if (isPasswordChangeRequired(e)) throw e;
       return null;
     }
   }
@@ -462,12 +488,15 @@
   // H7: dashboard-load enforcement. Returns true when the signed-in
   // user must change their password before using a dashboard; callers
   // redirect to the change-password screen (index.html?change_password=1)
-  // and return early. Never throws.
+  // and return early. Never throws — except for a
+  // password_change_required 403, which is re-thrown so the caller
+  // can route to the change-password screen on it (see fetchProfile).
   async function mustChangePassword() {
     try {
       var profile = await fetchProfile();
       return !!(profile && profile.must_change_password === true);
     } catch (e) {
+      if (isPasswordChangeRequired(e)) throw e;
       return false;
     }
   }
@@ -550,6 +579,20 @@
     }
   }
 
+  // N1: re-issue a member's registration (login) OTP. Owner-only
+  // (permission can_manage_billing, same as Add Member — enforced
+  // server-side by the command function). Goes through the generic
+  // `command` Edge Function as CMD_REISSUE_MEMBER_OTP; there is no
+  // dedicated function for it. Returns {ok: true, otp,
+  // otp_expires_at} — the fresh OTP is valid for 7 days by default
+  // (otp_expires_at is the source of truth; the UI shows that date).
+  // The previous OTP stops working as soon as this one is issued.
+  // The OTP itself is shown to the owner, who shares it with the
+  // member on WhatsApp (see owner_dashboard.js); it is never logged.
+  async function reissueMemberOtp(memberId) {
+    return command('CMD_REISSUE_MEMBER_OTP', { member_id: memberId });
+  }
+
   // --- Kiosk (anonymous: apikey only, NO Authorization header) ---
 
   // Replaces GET /api/kiosk/live.
@@ -621,6 +664,8 @@
     resetPassword: resetPassword,
     fetchProfile: fetchProfile,
     mustChangePassword: mustChangePassword,
+    isPasswordChangeRequired: isPasswordChangeRequired,
+    reissueMemberOtp: reissueMemberOtp,
     signOut: signOut,
     query: query,
     command: command,

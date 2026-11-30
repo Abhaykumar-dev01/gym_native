@@ -35,14 +35,19 @@ import {
   encryptText,
   generateGuestPassCode,
   generateRegistrationOtp,
+  generateUnusablePassword,
   hashGuestPassCode,
   sha256Hex,
   signInvoiceLink,
   signQrPayload,
   verifyQrPayload,
 } from "./crypto.ts";
-import { setMustChangePassword } from "./auth.ts";
-import { getServiceClient } from "./supabase.ts";
+import {
+  checkRateLimit,
+  recordRateLimitAttempt,
+  setMustChangePassword,
+  setOtpExpiry,
+} from "./auth.ts";
 
 type Db = SupabaseClient;
 
@@ -320,10 +325,17 @@ export async function resendWhatsappMessage(
 // is generated server-side here (crypto.getRandomValues, 100000–999999;
 // see generateRegistrationOtp). The OTP IS the temporary Auth password
 // (bcrypt hash + Auth user, exactly as the old random temporary password
-// was) and stays valid until first login + password reset — there is NO
-// expiry timer on it. A password supplied explicitly by staff is used
-// as-is instead, and the WhatsApp message then carries a `Password:`
-// line (redacted at rest as today).
+// was). N1: the OTP EXPIRES — profiles.otp_expires_at is set to now +
+// REGISTRATION_OTP_TTL_SECONDS (default 7 days; see
+// getRegistrationOtpTtlSeconds). After expiry the login flow rejects
+// sign-in with it (403 "Your login OTP has expired…"), Edge Functions
+// refuse the session until the password is changed, and the nightly job
+// randomises the Auth password so the OTP is dead even via a direct
+// grant. Staff re-issue a fresh OTP with reissueMemberOtp (command
+// CMD_REISSUE_MEMBER_OTP). A password supplied explicitly by staff is
+// used as-is instead, gets NO expiry (otp_expires_at NULL), and the
+// WhatsApp message then carries a `Password:` line (redacted at rest
+// as today).
 // DOB — members.fitness_profile.date_of_birth ("YYYY-MM-DD", validated
 // by validateDateOfBirth) is the recovery credential for the
 // forgot-password flow (see login_flow.ts). No migration: jsonb.
@@ -344,6 +356,26 @@ export interface CreateMemberInput {
   created_by?: string | null;
 }
 
+/**
+ * Registration-OTP lifetime (N1). Default 604800 s = 7 days; override
+ * with env REGISTRATION_OTP_TTL_SECONDS. A missing, unparsable, or
+ * non-positive value falls back to the default (never 0 — a 0 TTL
+ * would expire every OTP instantly).
+ */
+export const REGISTRATION_OTP_TTL_SECONDS_DEFAULT = 604800;
+
+export function getRegistrationOtpTtlSeconds(): number {
+  const raw = Deno.env.get("REGISTRATION_OTP_TTL_SECONDS");
+  const parsed = raw !== undefined ? parseInt(raw, 10) : NaN;
+  if (!Number.isFinite(parsed) || parsed <= 0) return REGISTRATION_OTP_TTL_SECONDS_DEFAULT;
+  return parsed;
+}
+
+/** ISO timestamp `ttl` seconds from `now` — the registration-OTP expiry. */
+export function computeRegistrationOtpExpiresAt(now: Date = new Date()): string {
+  return new Date(now.getTime() + getRegistrationOtpTtlSeconds() * 1000).toISOString();
+}
+
 export async function createMemberWithMembership(db: Db, data: CreateMemberInput) {
   const now = new Date();
   const nowStr = now.toISOString();
@@ -351,11 +383,14 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
   // H2: no password supplied (the frontend no longer prefills one) ->
   // generate a 6-digit registration OTP server-side. The OTP IS the
   // temporary Auth password (bcrypt hash, Auth user, transient WhatsApp
-  // message only) and has NO expiry timer — it stays valid until first
-  // login + password reset. A supplied password is used as-is instead.
+  // message only). N1: it expires at now + REGISTRATION_OTP_TTL_SECONDS
+  // (default 7 days) — profiles.otp_expires_at is set in
+  // createMemberAuthUser below. A supplied password is used as-is
+  // instead and gets NO expiry (otp_expires_at NULL).
   const suppliedPassword = data.password && data.password.trim() ? data.password : null;
   const registrationOtp = suppliedPassword ? null : generateRegistrationOtp();
   const tempPassword = suppliedPassword ?? registrationOtp!;
+  const otpExpiresAt = registrationOtp ? computeRegistrationOtpExpiresAt(now) : null;
 
   // DOB lives in fitness_profile.date_of_birth ("YYYY-MM-DD"); it is the
   // forgot-password recovery credential, so an invalid value fails the
@@ -415,7 +450,9 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
 
   // Supabase Auth user + profile, so the member can sign in with the
   // temporary password (see the header note for the failure policy).
-  await createMemberAuthUser(db, member._id as string, { ...data, password: tempPassword }, String(branch._id));
+  // The OTP expiry (or NULL for a supplied password) is persisted on
+  // the profiles row by createMemberAuthUser.
+  await createMemberAuthUser(db, member._id as string, { ...data, password: tempPassword }, String(branch._id), otpExpiresAt);
 
   const expiryDate = new Date(now);
   expiryDate.setMonth(expiryDate.getMonth() + (plan.duration_type === "annual" ? 12 : 1));
@@ -535,15 +572,25 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
 /**
  * Create the Supabase Auth user + public.profiles row for a new member.
  * Failure is logged, not thrown: the gym records already exist (see header).
+ *
+ * `db` is the service-role client the caller already holds (all
+ * production callers pass getServiceClient()); it is used directly for
+ * the admin API + the profiles upsert, so the function is unit-testable
+ * against the in-memory fake client. `otpExpiresAt` is the registration
+ * OTP expiry (now + REGISTRATION_OTP_TTL_SECONDS) when the member was
+ * registered without a supplied password, else NULL (no expiry) — it is
+ * persisted on the profiles row in the same upsert, so the value cannot
+ * be lost between the Auth-user create and a later write.
  */
 export async function createMemberAuthUser(
-  _db: Db,
+  db: Db,
   memberId: string,
   data: { email: string; password: string; full_name: string },
   branchId: string,
+  otpExpiresAt: string | null = null,
 ): Promise<void> {
   try {
-    const admin = getServiceClient();
+    const admin = db;
     // app_metadata is what the FRONTEND routes on (normalizeUser reads
     // role/userType/permissions from app_metadata). The profiles row below
     // stays the backend source of truth; this is only a routing cache.
@@ -577,6 +624,8 @@ export async function createMemberAuthUser(
         member_id: memberId,
         provider_id: null,
         branch_ids: [branchId],
+        // N1: the registration-OTP expiry (NULL for a supplied password).
+        otp_expires_at: otpExpiresAt,
         updated_at: new Date().toISOString(),
       },
       { onConflict: "id" },
@@ -592,6 +641,103 @@ export async function createMemberAuthUser(
       memberId,
       e instanceof Error ? e.message : e,
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Registration-OTP re-issue (N1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Re-issue a fresh registration OTP for an existing member (staff
+ * action — command CMD_REISSUE_MEMBER_OTP, permission
+ * can_manage_billing). Used when the member's OTP expired before
+ * first login, or was lost. Generates a FRESH OTP, sets it as the
+ * Auth password via the admin API (which kills the old OTP), sets
+ * profiles.otp_expires_at to now + the same TTL as registration,
+ * keeps must_change_password = true, resets the member's lockout
+ * counters (a staff-initiated fresh credential), and updates the
+ * legacy bcrypt hash in members.auth exactly as registration does.
+ * Returns { ok: true, otp, otp_expires_at } so the owner can send the
+ * new OTP on WhatsApp. The OTP itself is returned ONCE here — callers
+ * must treat it like the transient registration message (never store
+ * it; the whatsapp_messages log stores only the redacted text).
+ *
+ * Rate-limited per IP under purpose 'reissue-otp' (5 failed attempts
+ * / 15 min / IP, same bucket shape as login): ONLY failures consume
+ * the budget — a successful re-issue is never throttled, and a 429
+ * itself is never recorded.
+ *
+ * A member with no Auth user / no profiles row is a 404
+ * ("Member has no login account."), not a 500 — the member row exists
+ * but there is no credential to re-issue.
+ */
+export async function reissueMemberOtp(
+  db: Db,
+  memberIdInput: unknown,
+  ip: string,
+): Promise<{ ok: boolean; otp: string; otp_expires_at: string }> {
+  const rate = await checkRateLimit(db, ip, "reissue-otp");
+  if (!rate.allowed) {
+    throw new ApiError(
+      "Too many OTP re-issue attempts. Please try again in 15 minutes.",
+      429,
+      { retry_after_ms: rate.retryAfterMs },
+    );
+  }
+  try {
+    if (!isValidUuid(memberIdInput)) throw new ApiError("Member not found.", 404);
+    const memberId = String(memberIdInput);
+    const { data: member, error: memberErr } = await db
+      .from("members")
+      .select("_id, auth")
+      .eq("_id", memberId)
+      .maybeSingle();
+    if (memberErr) throw new ApiError(memberErr.message, 500);
+    if (!member) throw new ApiError("Member not found.", 404);
+    const { data: profile, error: profileErr } = await db
+      .from("profiles")
+      .select("id")
+      .eq("member_id", memberId)
+      .maybeSingle();
+    if (profileErr) throw new ApiError(profileErr.message, 500);
+    if (!profile) throw new ApiError("Member has no login account.", 404);
+    const authUserId = String(profile.id);
+
+    const otp = generateRegistrationOtp();
+    const otpExpiresAt = computeRegistrationOtpExpiresAt();
+    const { error: updErr } = await db.auth.admin.updateUserById(authUserId, {
+      password: otp,
+    });
+    if (updErr) throw new ApiError(updErr.message, 500);
+    // Legacy bcrypt hash + lockout reset, exactly as registration
+    // stores it (members.auth is the old Express shape; Auth is the
+    // source of truth for sign-in).
+    const auth = {
+      ...((member.auth ?? {}) as Record<string, unknown>),
+      password_hash: await bcrypt.hash(otp, 10),
+      failed_attempts: 0,
+      locked_until: null,
+    };
+    const { error: memErr } = await db
+      .from("members")
+      .update({ auth })
+      .eq("_id", memberId);
+    if (memErr) throw new ApiError(memErr.message, 500);
+    // Fresh expiry + keep the forced-change flag on (best-effort, never throws).
+    await setOtpExpiry(db, authUserId, otpExpiresAt);
+    await setMustChangePassword(db, authUserId, true);
+    return { ok: true, otp, otp_expires_at: otpExpiresAt };
+  } catch (e) {
+    // Only failures consume the reissue-otp budget; a 429 is never recorded.
+    if (!(e instanceof ApiError && e.statusCode === 429)) {
+      try {
+        await recordRateLimitAttempt(db, ip, "reissue-otp");
+      } catch (_recordErr) {
+        // Never let the rate-limit bookkeeping mask the real error.
+      }
+    }
+    throw e;
   }
 }
 
@@ -1519,7 +1665,10 @@ export function getISOWeekNumber(date: Date): number {
  * Asia/Kolkata). Steps, in order: expire past-due memberships (strict <
  * on expiry_date — the sync method above uses <=; both kept exactly),
  * sync member statuses, upsert the daily platform_analytics snapshot,
- * prune api_audit_logs older than 24h.
+ * prune api_audit_logs older than 24h, neutralise expired registration
+ * OTPs (N1 — profiles with must_change_password set whose
+ * otp_expires_at has passed get an unusable random Auth password;
+ * count reported as expired_otps_neutralised).
  *
  * Timezone note: the Express server computed "yesterday" in its local
  * timezone (Asia/Kolkata via the cron). Edge Functions run in UTC, so the
@@ -1637,14 +1786,58 @@ export async function executeNightlyJob(db: Db, targetDate: Date = new Date()) {
     .lt("timestamp", auditCutoff);
   if (pruneErr) throw new ApiError(pruneErr.message, 500);
 
+  // 5. Neutralise expired registration OTPs (N1). Profiles still flagged
+  // must_change_password whose otp_expires_at has passed get an unusable
+  // random Auth password (generateUnusablePassword — 32 random bytes,
+  // never stored anywhere), so the expired OTP stops working even via
+  // a direct grant to Supabase Auth, which bypasses the login flow's
+  // 403. The member is NOT unlocked by this: must_change_password
+  // stays true and staff must re-issue a fresh OTP (reissueMemberOtp).
+  // Best-effort per row AND for the step as a whole — a bad row (or a
+  // database where migration 006 has not run yet) must never abort
+  // the nightly job; failures are only logged and the count stays 0.
+  let expiredOtpsNeutralised = 0;
+  try {
+    const { data: expiredProfiles, error: expErr } = await db
+      .from("profiles")
+      .select("id")
+      .eq("must_change_password", true)
+      .lt("otp_expires_at", nowStr);
+    if (expErr) throw new ApiError(expErr.message, 500);
+    for (const row of (expiredProfiles ?? []) as Array<Record<string, unknown>>) {
+      try {
+        const { error: pwErr } = await db.auth.admin.updateUserById(
+          String(row.id),
+          { password: generateUnusablePassword() },
+        );
+        if (pwErr) throw new Error(pwErr.message);
+        expiredOtpsNeutralised++;
+      } catch (e) {
+        console.error(
+          "[CRON] Could not neutralise expired OTP for profile",
+          String(row.id),
+          e instanceof Error ? e.message : e,
+        );
+      }
+    }
+  } catch (e) {
+    console.error(
+      "[CRON] Expired-OTP neutralisation step failed:",
+      e instanceof Error ? e.message : e,
+    );
+  }
+
   console.log(
-    `[CRON] Nightly analytics updated. Expired memberships: ${expiredSubs ?? 0}, audit logs pruned: ${pruned ?? 0}`,
+    `[CRON] Nightly analytics updated. Expired memberships: ${expiredSubs ?? 0}, audit logs pruned: ${
+      pruned ?? 0
+    }, expired OTPs neutralised: ${expiredOtpsNeutralised}`,
   );
 
   return {
     expired_memberships_updated: expiredSubs ?? 0,
     expired_members_updated: expiredMembers ?? 0,
     audit_logs_pruned: pruned ?? 0,
+    expired_otps_neutralised: expiredOtpsNeutralised,
     snapshot: snapshotDoc,
   };
 }

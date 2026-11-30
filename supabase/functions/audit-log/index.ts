@@ -34,7 +34,14 @@ Deno.serve(async (req: Request) => {
     }
     // verify_jwt=true at the gateway + a verified caller profile here:
     // anonymous callers cannot write audit rows.
-    const profile = await getCallerProfile(req);
+    // N1 exemption: audit-log is write-only telemetry whose failures the
+    // frontend already swallows, and it is the second of only two
+    // getCallerProfile exemptions from the forced-password-change 403
+    // (the other is login change-password). A user mid-forced-change
+    // must still be able to log the 403 that blocked them — if this
+    // function enforced the flag, the audit trail would lose exactly
+    // the failures it exists to record.
+    const profile = await getCallerProfile(req, { allowMustChangePassword: true });
     const body = await parseJsonBody<Record<string, unknown>>(req);
 
     const type = typeof body.type === "string" ? body.type.trim().slice(0, 64) : "";

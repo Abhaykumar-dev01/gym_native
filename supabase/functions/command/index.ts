@@ -18,6 +18,23 @@
 // renew-member functions (no cross-function HTTP call). This is the
 // documented choice: one code path, same validation, same response data.
 //
+// CMD_REISSUE_MEMBER_OTP: staff with can_manage_billing re-issues a fresh
+// registration OTP for a member whose OTP expired (or was lost) before
+// first login. N1: service.reissueMemberOtp mints a new 6-digit OTP, sets
+// it as the Auth password (killing the old one), refreshes
+// profiles.otp_expires_at to now + REGISTRATION_OTP_TTL_SECONDS (7 days
+// by default), keeps must_change_password = true, and resets the lockout
+// counters. Returns { ok, otp, otp_expires_at } so the owner can send it
+// on WhatsApp. Rate-limited per IP under purpose 'reissue-otp' (5 failed
+// attempts / 15 min / IP; only failures consume budget).
+//
+// N1 — forced password change is now enforced server-side in
+// getCallerProfile: any authenticated caller whose profile still has
+// must_change_password set gets 403 { code: "password_change_required" }
+// from every command EXCEPT login change-password and audit-log (which
+// are exempt by design — see those functions). That includes staff
+// running commands here: change the password first.
+//
 // CMD_GUEST_CHECKIN: ANONYMOUS — the frontend calls it with no
 // Authorization header because the guest pass code IS the credential
 // (old POST /api/kiosk/guest-checkin -> redeemGuestPass). Auth is skipped
@@ -52,6 +69,7 @@ import {
   logMemberSelfAttendance,
   redeemGuestPass,
   registerMemberForEvent,
+  reissueMemberOtp,
   renewMemberSubscription,
   syncExpiredMemberStatuses,
   updateMemberProfile,
@@ -83,7 +101,12 @@ interface RegistryEntry {
   permission: string | null;
   /** null userType + null permission + anonymous=true skips auth entirely. */
   anonymous?: boolean;
-  handler: (db: Db, params: Params, profile: CallerProfile | null) => Promise<unknown>;
+  /**
+   * `ip` is the caller's client IP (4th arg, dispatcher-supplied) —
+   * only handlers that rate-limit themselves (CMD_REISSUE_MEMBER_OTP)
+   * use it; the rest ignore it.
+   */
+  handler: (db: Db, params: Params, profile: CallerProfile | null, ip?: string) => Promise<unknown>;
 }
 
 const err400 = (message: string) => new ApiError(message, 400);
@@ -140,6 +163,19 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
         auto_renew: params.auto_renew !== undefined ? Boolean(params.auto_renew) : true,
         created_by: profile ? callerEntityId(profile) : null,
       });
+    },
+  },
+
+  CMD_REISSUE_MEMBER_OTP: {
+    userType: "staff",
+    permission: "can_manage_billing",
+    handler: async (db, params, _profile, ip) => {
+      if (!params.member_id || !isValidUuid(params.member_id)) {
+        throw err400("Valid member_id is required.");
+      }
+      // N1: rate-limited per IP inside reissueMemberOtp (purpose
+      // 'reissue-otp', 5 failed / 15 min; only failures consume budget).
+      return await reissueMemberOtp(db, String(params.member_id), ip ?? "unknown");
     },
   },
 
@@ -397,7 +433,7 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const rawResult = await entry.handler(service, params, profile);
+    const rawResult = await entry.handler(service, params, profile, ip);
     const data = normalize(rawResult);
     await recordAudit(service, { type: "command", code: commandCode, statusCode: 200, userId });
     return jsonResponse(req, {

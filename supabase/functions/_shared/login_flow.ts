@@ -8,6 +8,20 @@
 // Flow (C1): per-IP rate limit -> identity lookup + lockout check ->
 // anon-client signInWithPassword -> lockout reset + session return.
 // See login/index.ts for the full contract.
+//
+// N1 — registration-OTP expiry: a member registered without a supplied
+// password carries profiles.otp_expires_at = registration + 7 days
+// (REGISTRATION_OTP_TTL_SECONDS, default 604800; see service.ts). The
+// OTP is NOT valid forever any more: after a successful sign-in,
+// processLogin rejects with 403 "Your login OTP has expired…" when
+// must_change_password is set and the expiry has passed, and the
+// session tokens from that sign-in are dropped, never returned.
+// Owner-supplied passwords have otp_expires_at NULL and are unaffected.
+// Every successful password change (change-password AND reset-password)
+// clears BOTH must_change_password and otp_expires_at, via
+// clearForcedPasswordChange in auth.ts. The legacy bcrypt hash in
+// members.auth is NOT updated on a change — Supabase Auth is the
+// source of truth for sign-in.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError } from "./http.ts";
@@ -15,6 +29,7 @@ import {
   assertLoginRateLimit,
   checkLoginRateLimit,
   checkRateLimit,
+  clearForcedPasswordChange,
   getProfileByAuthUserId,
   isLocked,
   lockoutMessage,
@@ -24,13 +39,15 @@ import {
   recordRateLimitAttempt,
   resetMemberLockout,
   resetProviderLockout,
-  setMustChangePassword,
   type MemberAuthRow,
   type ProviderAuthRow,
 } from "./auth.ts";
 import { getInvoiceSigningKey, hmacSha256Hex, sha256Hex, timingSafeEqual } from "./crypto.ts";
 
 export const GENERIC_LOGIN_ERROR = "Invalid email or password.";
+
+/** N1: a registration OTP past its profiles.otp_expires_at. 403, no session. */
+export const EXPIRED_OTP_ERROR = "Your login OTP has expired. Ask the front desk for a new one.";
 
 type Identity =
   | { kind: "member"; row: MemberAuthRow }
@@ -128,6 +145,19 @@ export async function processLogin(
   if (identity?.kind === "provider") await resetProviderLockout(service, identity.row);
   await recordLoginAttempt(service, ip, true, email);
   const profile = await getProfileByAuthUserId(service, data.user.id);
+  // N1: an expired registration OTP must not yield a session. The
+  // password was correct (sign-in succeeded), so no failure is recorded
+  // — but the tokens from that sign-in are dropped here, never returned.
+  // Only members still flagged must_change_password WITH a set expiry
+  // are rejected: owner-supplied passwords have otp_expires_at NULL
+  // and sign in fine, as do members who already changed their password
+  // (flag false).
+  if (profile.must_change_password && profile.otp_expires_at) {
+    const expiresAtMs = new Date(profile.otp_expires_at).getTime();
+    if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
+      throw new ApiError(EXPIRED_OTP_ERROR, 403, { code: "otp_expired" });
+    }
+  }
   return {
     access_token: data.session.access_token,
     refresh_token: data.session.refresh_token,
@@ -150,8 +180,9 @@ export async function processChangePassword(
     password: newPassword,
   });
   if (error) throw new ApiError(error.message, 500);
-  // H7: the forced change is done — clear the flag (best-effort, never throws).
-  await setMustChangePassword(service, authUserId, false);
+  // H7/N1: the forced change is done — clear BOTH the flag and the OTP
+  // expiry (best-effort, never throws; see clearForcedPasswordChange).
+  await clearForcedPasswordChange(service, authUserId);
   return { ok: true };
 }
 
@@ -300,8 +331,9 @@ export async function processForgotPassword(
  * Reset-password flow (exported for tests). POST { token, new_password }
  * -> 200 { ok: true }. Verifies the HMAC token + expiry, updates the
  * Auth password via the admin API, and clears must_change_password
- * (same as change-password). New passwords must be at least 8 chars.
- * The Auth user is found via the profiles row for the token's member id.
+ * AND otp_expires_at (same as change-password). New passwords must be
+ * at least 8 chars. The Auth user is found via the profiles row for
+ * the token's member id.
  */
 export async function processResetPassword(
   service: SupabaseClient,
@@ -325,7 +357,8 @@ export async function processResetPassword(
     password: newPassword,
   });
   if (updErr) throw new ApiError(updErr.message, 500);
-  // The reset is the forced change — clear the flag (best-effort, never throws).
-  await setMustChangePassword(service, authUserId, false);
+  // The reset is the forced change — clear BOTH the flag and the OTP
+  // expiry (best-effort, never throws; see clearForcedPasswordChange).
+  await clearForcedPasswordChange(service, authUserId);
   return { ok: true };
 }

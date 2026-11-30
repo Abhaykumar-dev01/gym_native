@@ -22,13 +22,26 @@
 //          returned: 200 { access_token, refresh_token, user, profile }
 //          (profile is the profiles row, including must_change_password;
 //          the frontend hands the tokens to client.auth.setSession()).
+//          N1: EXCEPT when the sign-in used an expired registration
+//          OTP — must_change_password set and profiles.otp_expires_at
+//          in the past -> 403 "Your login OTP has expired. Ask the
+//          front desk for a new one." ({ code: "otp_expired" }) and
+//          the tokens from that sign-in are dropped, never returned.
+//          Owner-supplied passwords (otp_expires_at NULL) are
+//          unaffected. A fresh OTP is re-issued by staff
+//          (CMD_REISSUE_MEMBER_OTP); the nightly job also randomises
+//          the Auth password of expired OTPs within 24h.
 //   * Every attempt is audit-logged (type 'auth', code 'login').
 //
 // POST /functions/v1/login  { action: 'change-password', new_password }
 //   * Requires a session (Authorization: Bearer <user JWT>). Verifies the
 //     JWT, updates the password via the admin client, and clears
-//     profiles.must_change_password for that user. 200 { ok: true }.
-//     New passwords must be at least 8 characters.
+//     profiles.must_change_password AND profiles.otp_expires_at for that
+//     user. 200 { ok: true }. New passwords must be at least 8 characters.
+//     N1: this is one of only TWO getCallerProfile exemptions from the
+//     forced-password-change 403 (the other is audit-log) — the caller
+//     MUST be able to reach this action while the flag is still set,
+//     or they could never clear it.
 //
 // POST /functions/v1/login  { action: 'forgot-password', phone, date_of_birth }
 //   * Anonymous. Finds the member by phone hash, compares the supplied
@@ -46,8 +59,8 @@
 //   * Anonymous. Verifies the HMAC token + expiry (generic 400
 //     "Invalid or expired reset token." when malformed, expired, or
 //     tampered), updates the Auth password via the admin client, and
-//     clears profiles.must_change_password. 200 { ok: true }. New
-//     passwords must be at least 8 characters.
+//     clears profiles.must_change_password AND profiles.otp_expires_at.
+//     200 { ok: true }. New passwords must be at least 8 characters.
 //
 // The flow itself lives in _shared/login_flow.ts (unit-testable without
 // importing this handler module). No request bodies, phones, passwords,
@@ -76,7 +89,10 @@ Deno.serve(async (req: Request) => {
 
     if (body.action === "change-password") {
       code = "change-password";
-      const profile = await getCallerProfile(req);
+      // N1 exemption: the caller must reach this action while
+      // must_change_password is still set, or the flag could never
+      // be cleared. (The other exemption is audit-log.)
+      const profile = await getCallerProfile(req, { allowMustChangePassword: true });
       userId = profile.id;
       const result = await processChangePassword(service, profile.id, body.new_password);
       await recordAudit(service, { type: "auth", code, statusCode: 200, userId });

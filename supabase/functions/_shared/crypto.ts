@@ -115,17 +115,32 @@ export function generateTemporaryPassword(length = 12): string {
  * registered without a supplied password). A 6-digit numeric code,
  * 100000–999999, from `crypto.getRandomValues`. The OTP IS the member's
  * temporary Supabase Auth password (bcrypt-hashed in members.auth and
- * set on the Auth user, exactly as the temporary password was) and it
- * stays valid until first login + password reset — there is NO expiry
- * timer on it. It is single-use in practice: once the member resets
- * their password (forced by profiles.must_change_password) the Auth
- * password changes and the OTP stops working. The OTP is sent once in
- * the transient WhatsApp message and NEVER stored (see
- * redactWhatsappPassword in service.ts).
+ * set on the Auth user, exactly as the temporary password was). N1: it
+ * EXPIRES — profiles.otp_expires_at is now + REGISTRATION_OTP_TTL_SECONDS
+ * (default 7 days; see service.ts). After expiry the login flow rejects
+ * sign-in with the OTP (403) and the nightly job randomises the Auth
+ * password, so a fresh OTP must be re-issued by staff. It is single-use
+ * in practice: once the member resets their password (forced by
+ * profiles.must_change_password) the Auth password changes and the OTP
+ * stops working. The OTP is sent once in the transient WhatsApp message
+ * and NEVER stored (see redactWhatsappPassword in service.ts).
  */
 export function generateRegistrationOtp(): string {
   const [value] = crypto.getRandomValues(new Uint32Array(1));
   return String(100000 + (value % 900000));
+}
+
+/**
+ * Unusable password (N1): 32 random bytes as 64 hex chars from
+ * `crypto.getRandomValues`. Used ONLY by the nightly job to neutralise
+ * an expired registration OTP: it replaces the Auth password with a
+ * value nobody knows and which is never stored anywhere, so the
+ * expired OTP can no longer sign in — not even via a direct grant.
+ * Never returned, logged, or persisted.
+ */
+export function generateUnusablePassword(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /**

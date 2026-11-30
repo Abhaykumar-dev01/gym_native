@@ -34,7 +34,17 @@ export async function resolveJwtMemberId(req: Request): Promise<string | null> {
   try {
     const profile = await getCallerProfile(req);
     return profile.member_id;
-  } catch (_e) {
+  } catch (e) {
+    // N1: a member who must still change their password is told so
+    // (403 password_change_required), NOT folded into the generic
+    // check-in failure — they need the password-change screen, not a
+    // retry, and the member-scan path is meant to 403 for them.
+    if (
+      e instanceof ApiError && e.statusCode === 403 &&
+      (e.details as Record<string, unknown> | undefined)?.code === "password_change_required"
+    ) {
+      throw e;
+    }
     return null;
   }
 }
@@ -151,8 +161,16 @@ export async function processQrCheckin(
     return { status: 201, data: { message: "Attendance marked", ...result }, memberId };
   } catch (err) {
     // 429s are never recorded (the IP is already over the limit); every
-    // other failure counts once toward the limit.
+    // other failure counts once toward the limit — EXCEPT the N1
+    // password-change 403, which is not a failed check-in guess and
+    // must reach the member unchanged.
     if (err instanceof ApiError && err.statusCode === 429) throw err;
+    if (
+      err instanceof ApiError && err.statusCode === 403 &&
+      (err.details as Record<string, unknown> | undefined)?.code === "password_change_required"
+    ) {
+      throw err;
+    }
     await fail(err);
     // Unreachable (fail always throws) — keeps the type checker happy.
     throw err instanceof Error ? err : new ApiError(CHECKIN_FAILED, 400);

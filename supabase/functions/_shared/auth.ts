@@ -18,7 +18,7 @@
 //     email, purpose, attempted_at; RLS enabled with no policies, so
 //     only the service_role Edge Functions can read/write it).
 //     Rows carry a `purpose` ('login' | 'qr-checkin' | 'guest-checkin' |
-//     'forgot-password'), so each anonymous flow has its own
+//     'forgot-password' | 'reissue-otp'), so each anonymous flow has its own
 //     5/15-min/IP bucket.
 //   * 5 failed attempts / 15 minutes / IP; the 6th attempt is rejected
 //     with 429 and 'Too many login attempts. Please try again in 15 minutes.'
@@ -62,16 +62,60 @@ export interface CallerProfile {
   branch_ids: string[];
   /** True when the user must change their (temporary) password on next login (H7). */
   must_change_password?: boolean;
+  /**
+   * ISO expiry of the registration OTP (N1). Set only for members
+   * registered without a supplied password; NULL/undefined = no OTP
+   * expiry (owner-supplied password, or a pre-N1 row).
+   */
+  otp_expires_at?: string | null;
+}
+
+/**
+ * Options for getCallerProfile. `allowMustChangePassword` exempts the
+ * caller from the forced-password-change enforcement — ONLY for flows
+ * that exist to clear the flag (login change-password) or for
+ * write-only telemetry whose failures are already swallowed
+ * (audit-log); see the call sites.
+ */
+export interface GetCallerProfileOptions {
+  allowMustChangePassword?: boolean;
+}
+
+/**
+ * N1 server-side enforcement of the forced password change. A caller
+ * whose profile still has must_change_password set may do NOTHING
+ * except change their password (or write an audit row): every
+ * authenticated Edge Function resolves its caller through
+ * getCallerProfile, which calls this, so the flag cannot be bypassed
+ * by calling an API directly with a still-valid session. Throws
+ * ApiError 403 with code "password_change_required".
+ */
+export function enforceNoPendingPasswordChange(
+  profile: CallerProfile,
+  allowMustChangePassword = false,
+): void {
+  if (!allowMustChangePassword && profile.must_change_password) {
+    throw new ApiError("Password change required.", 403, {
+      code: "password_change_required",
+    });
+  }
 }
 
 /** Resolve the caller from the Authorization header. 401 when missing/invalid. */
-export async function getCallerProfile(req: Request): Promise<CallerProfile> {
+export async function getCallerProfile(
+  req: Request,
+  options: GetCallerProfileOptions = {},
+): Promise<CallerProfile> {
   const anon = getAnonClient(req);
   const { data, error } = await anon.auth.getUser();
   if (error || !data.user) {
     throw new ApiError("Access denied. Missing or invalid token.", 401);
   }
-  return await getProfileByAuthUserId(getServiceClient(), data.user.id);
+  const profile = await getProfileByAuthUserId(getServiceClient(), data.user.id);
+  // N1: enforced by default; only the exempt call sites pass
+  // allowMustChangePassword (see GetCallerProfileOptions).
+  enforceNoPendingPasswordChange(profile, options.allowMustChangePassword ?? false);
+  return profile;
 }
 
 /** Resolve a profiles row by Auth user id. 403 when no gym profile exists. */
@@ -81,7 +125,7 @@ export async function getProfileByAuthUserId(
 ): Promise<CallerProfile> {
   const { data: profile, error: profileError } = await service
     .from("profiles")
-    .select("id, role, permissions, member_id, provider_id, branch_ids, must_change_password")
+    .select("id, role, permissions, member_id, provider_id, branch_ids, must_change_password, otp_expires_at")
     .eq("id", authUserId)
     .maybeSingle();
   if (profileError) throw new ApiError(profileError.message, 500);
@@ -98,6 +142,7 @@ export async function getProfileByAuthUserId(
     provider_id: (profile.provider_id as string | null) ?? null,
     branch_ids: (profile.branch_ids ?? []) as string[],
     must_change_password: (profile.must_change_password as boolean | undefined) ?? false,
+    otp_expires_at: (profile.otp_expires_at as string | null | undefined) ?? null,
   };
 }
 
@@ -147,7 +192,7 @@ export const LOGIN_RATE_LIMIT_MAX = 5;
 export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
 /** Rate-limit purposes stored in login_attempts.purpose (one bucket per flow). */
-export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin" | "forgot-password";
+export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin" | "forgot-password" | "reissue-otp";
 
 /**
  * Client IP, least-spoofable first: cf-connecting-ip / x-real-ip are set
@@ -389,8 +434,74 @@ export async function verifyPassword(plain: string, hash: string): Promise<boole
 }
 
 // ---------------------------------------------------------------------------
-// Forced password change (H7)
+// Forced password change (H7) + registration-OTP expiry (N1)
 // ---------------------------------------------------------------------------
+
+/**
+ * Best-effort set/clear of profiles.otp_expires_at (N1). NEVER throws:
+ * the column is added by migration 006; on a database where it has not
+ * been applied yet the update fails and is only logged, so registration
+ * / re-issue keep working. Mirrors setMustChangePassword. Callers must
+ * not depend on the return value.
+ */
+export async function setOtpExpiry(
+  service: SupabaseClient,
+  authUserId: string,
+  expiresAt: string | null,
+): Promise<void> {
+  try {
+    const { error } = await service
+      .from("profiles")
+      .update({ otp_expires_at: expiresAt })
+      .eq("id", authUserId);
+    if (error) {
+      console.error(
+        "[AUTH] otp_expires_at update failed (column may not exist yet):",
+        error.message,
+      );
+    }
+  } catch (e) {
+    console.error(
+      "[AUTH] otp_expires_at update failed (column may not exist yet):",
+      e instanceof Error ? e.message : e,
+    );
+  }
+}
+
+/**
+ * Best-effort clear of BOTH forced-password-change markers (N1):
+ * profiles.must_change_password = false AND otp_expires_at = NULL.
+ * Used on every successful password change (change-password and
+ * reset-password flows). NEVER throws. Tries the combined update
+ * first; if that fails (e.g. otp_expires_at does not exist yet on a
+ * pre-migration-006 database) it falls back to clearing
+ * must_change_password alone, so the flag can never be left set by a
+ * missing column.
+ */
+export async function clearForcedPasswordChange(
+  service: SupabaseClient,
+  authUserId: string,
+): Promise<void> {
+  try {
+    const { error } = await service
+      .from("profiles")
+      .update({ must_change_password: false, otp_expires_at: null })
+      .eq("id", authUserId);
+    if (error) {
+      console.error(
+        "[AUTH] forced-password-change clear failed, falling back to the flag alone:",
+        error.message,
+      );
+      await setMustChangePassword(service, authUserId, false);
+    }
+  } catch (e) {
+    console.error(
+      "[AUTH] forced-password-change clear failed, falling back to the flag alone:",
+      e instanceof Error ? e.message : e,
+    );
+    await setMustChangePassword(service, authUserId, false);
+  }
+}
 
 /**
  * Best-effort set/clear of profiles.must_change_password. NEVER throws:

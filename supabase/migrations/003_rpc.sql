@@ -12,6 +12,11 @@
 --   * Every function except q_kiosk_live checks the caller's
 --     public.profiles row FIRST (role + permissions jsonb, via
 --     auth.uid()) and RAISE EXCEPTION 'Access denied. ...' on failure.
+--     The same check also enforces profiles.must_change_password (N1):
+--     a profile with the flag set gets
+--     RAISE EXCEPTION 'password_change_required: ...' from
+--     _rpc_profile() before any data is read, so a forced password
+--     change cannot be bypassed by calling the RPCs directly.
 --     q_kiosk_live is ANONYMOUS by design (the kiosk display page has
 --     no session): it takes no auth, is granted to anon, and returns
 --     only the public live summary (branch + today's check-in names).
@@ -143,6 +148,21 @@ BEGIN
   SELECT * INTO v_profile FROM public.profiles WHERE id = auth.uid();
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Access denied. No profile for this user.';
+  END IF;
+  -- N1 (audit fix): server-side forced password change. Every
+  -- authenticated q_* RPC resolves its caller through this function
+  -- FIRST, so raising here blocks all of them for a profile whose
+  -- temporary (registration OTP) password has not been changed yet.
+  -- The frontend-only gate was bypassable by calling the RPCs
+  -- directly. Anonymous callers never reach this function (auth.uid()
+  -- IS NULL raises above), so q_kiosk_live is unaffected. The
+  -- change-password path itself is an Edge Function, not an RPC, so
+  -- a flagged user can still change their password; the flag is
+  -- cleared server-side on success. The 'password_change_required:'
+  -- prefix is the machine-readable code the frontend / Edge
+  -- Functions match on (no such code existed before — new string).
+  IF COALESCE(v_profile.must_change_password, false) THEN
+    RAISE EXCEPTION 'password_change_required: You must change your temporary password before continuing.';
   END IF;
   RETURN v_profile;
 END;

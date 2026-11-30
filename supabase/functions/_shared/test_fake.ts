@@ -17,7 +17,7 @@
 
 export type Row = Record<string, any>;
 
-type FilterOp = "eq" | "gte" | "gt" | "lte" | "lt" | "in";
+type FilterOp = "eq" | "gte" | "gt" | "lte" | "lt" | "in" | "not-in";
 interface Filter {
   col: string;
   op: FilterOp;
@@ -40,6 +40,8 @@ function matches(row: Row, filters: Filter[], orFilters: Filter[] = []): boolean
         return v < f.value;
       case "in":
         return Array.isArray(f.value) && f.value.includes(v);
+      case "not-in":
+        return Array.isArray(f.value) && !f.value.includes(v);
     }
   });
   // PostgREST .or("a.eq.1,b.eq.2") is an OR group ANDed with the rest.
@@ -47,7 +49,7 @@ function matches(row: Row, filters: Filter[], orFilters: Filter[] = []): boolean
 }
 
 export class FakeBuilder {
-  private op: "select" | "insert" | "update" | "delete" | null = null;
+  private op: "select" | "insert" | "update" | "delete" | "upsert" | null = null;
   private filters: Filter[] = [];
   private orFilters: Filter[] = [];
   private orderCol: string | null = null;
@@ -55,6 +57,8 @@ export class FakeBuilder {
   private limitN: number | null = null;
   private insertRows: Row[] = [];
   private updatePatch: Row = {};
+  private upsertRow: Row = {};
+  private upsertConflictCols: string[] = [];
   private countExact = false;
 
   constructor(
@@ -108,6 +112,35 @@ export class FakeBuilder {
 
   in(col: string, values: any[]): this {
     this.filters.push({ col, op: "in", value: values });
+    return this;
+  }
+
+  /**
+   * PostgREST .not(col, op, value) — only the `not(col, "in",
+   * "(a,b)")` form is supported (the shape executeNightlyJob /
+   * syncExpiredMemberStatuses use to exclude ids).
+   */
+  not(col: string, op: string, value: any): this {
+    if (op === "in") {
+      const ids = String(value).replace(/^\(|\)$/g, "").split(",").map((s) => s.trim()).filter(Boolean);
+      this.filters.push({ col, op: "not-in", value: ids });
+      return this;
+    }
+    throw new Error(`unsupported .not() op: ${op}`);
+  }
+
+  /**
+   * PostgREST .upsert(row, { onConflict }) — insert the row, or update
+   * the existing row whose onConflict columns all match (used by
+   * createMemberAuthUser's profiles upsert and the nightly
+   * platform_analytics snapshot).
+   */
+  upsert(row: Row, opts?: { onConflict?: string }): this {
+    this.op = "upsert";
+    this.upsertRow = row;
+    this.upsertConflictCols = opts?.onConflict
+      ? opts.onConflict.split(",").map((c) => c.trim()).filter(Boolean)
+      : [];
     return this;
   }
 
@@ -192,6 +225,19 @@ export class FakeBuilder {
       });
       return { data: inserted, error: null, count: inserted.length };
     }
+    if (this.op === "upsert") {
+      const row: Row = { ...this.upsertRow };
+      const existing = this.upsertConflictCols.length > 0
+        ? store.find((r) => this.upsertConflictCols.every((c) => r[c] === row[c]))
+        : undefined;
+      if (existing) {
+        Object.assign(existing, row);
+        return { data: [existing], error: null, count: 1 };
+      }
+      if (row._id === undefined && row.id === undefined) row._id = crypto.randomUUID();
+      store.push(row);
+      return { data: [row], error: null, count: 1 };
+    }
     if (this.op === "update") {
       const targets = store.filter((r) => matches(r, this.filters, this.orFilters));
       for (const row of targets) Object.assign(row, this.updatePatch);
@@ -211,6 +257,10 @@ export class FakeClient {
   adminCalls: Array<{ id: string; attrs: Record<string, unknown> }> = [];
   /** Override to make the next admin call fail. */
   adminError: { message: string } | null = null;
+  /** Auth users created through admin.createUser (registration flow). */
+  adminUsers: Array<{ id: string; email?: string }> = [];
+  /** Recorded admin.createUser calls (registration flow). */
+  adminCreateUserCalls: Array<{ id: string; attrs: Record<string, unknown> }> = [];
 
   constructor(initial: Record<string, Row[]> = {}) {
     for (const [table, rows] of Object.entries(initial)) {
@@ -220,6 +270,16 @@ export class FakeClient {
 
   auth = {
     admin: {
+      createUser: (attrs: Record<string, unknown>) => {
+        const id = crypto.randomUUID();
+        this.adminUsers.push({ id, email: attrs.email as string | undefined });
+        this.adminCreateUserCalls.push({ id, attrs });
+        if (this.adminError) return { data: { user: null }, error: this.adminError };
+        return { data: { user: { id } }, error: null };
+      },
+      listUsers: (_opts?: Record<string, unknown>) => {
+        return { data: { users: [...this.adminUsers] }, error: null };
+      },
       updateUserById: (id: string, attrs: Record<string, unknown>) => {
         this.adminCalls.push({ id, attrs });
         if (this.adminError) return { data: { user: null }, error: this.adminError };

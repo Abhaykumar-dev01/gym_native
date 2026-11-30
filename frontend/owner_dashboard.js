@@ -208,9 +208,22 @@
 
       // H7: a temporary password must be changed before any dashboard
       // use — send the user back to the change-password screen.
-      if (await window.PulseFit.mustChangePassword()) {
-        window.location.replace('./index.html?change_password=1');
-        return;
+      // N1: the profiles read itself can fail with 403
+      // password_change_required when the flag was set after this
+      // session started — same redirect, not a blank dashboard.
+      try {
+        if (await window.PulseFit.mustChangePassword()) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+      } catch (err) {
+        if (window.PulseFit.isPasswordChangeRequired(err)) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+        // Any other profiles-read failure: proceed (old behaviour —
+        // 'unknown' means 'no forced change'); the login flow itself
+        // still enforces the flag.
       }
 
       await this.loadAllMetrics();
@@ -361,6 +374,14 @@
                   } else {
                     actionHtml = `<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>`;
                   }
+
+                  // N1: re-issue the member's registration (login) OTP
+                  // — same pill styling as the follow-up action, on
+                  // every member row. Handled by the delegated
+                  // .reissue-otp-btn click in bindActions (§7).
+                  actionHtml +=
+                    ' ' +
+                    `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
 
                   return (
                     '<tr class="border-t border-border">' +
@@ -977,6 +998,16 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           }
         }
 
+        const reissueOtpBtn = e.target.closest('.reissue-otp-btn');
+        if (reissueOtpBtn) {
+          e.preventDefault();
+          this.openReissueOtpModal(
+            reissueOtpBtn.getAttribute('data-member-id'),
+            reissueOtpBtn.getAttribute('data-member-name') || 'Member'
+          );
+          return;
+        }
+
         const resendBtn = e.target.closest('[data-resend-message-id]');
         if (resendBtn) {
           e.preventDefault();
@@ -1268,6 +1299,117 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           new CustomEvent('renew', { bubbles: true, detail: { memberId, memberName } })
         );
         this.openRenewMemberModal(memberId, memberName);
+      });
+    }
+
+    // N1: copy helper for the re-issue OTP result modal (Clipboard API
+    // with a textarea fallback for older browsers / non-secure contexts).
+    copyTextToClipboard(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+      }
+      return new Promise((resolve, reject) => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) resolve();
+          else reject(new Error('Copy failed'));
+        } catch (e) {
+          document.body.removeChild(ta);
+          reject(e);
+        }
+      });
+    }
+
+    // N1: re-issue a member's registration (login) OTP. Confirm-then-call
+    // modal, following the openExpiredConfirmModal shape: a confirm step
+    // (the old OTP stops working; the new one is valid for 7 days), then
+    // CMD_REISSUE_MEMBER_OTP via window.PulseFit.reissueMemberOtp(). On
+    // success a result modal shows the fresh OTP + its expiry with Copy
+    // buttons, so the owner can paste it into WhatsApp (the command
+    // returns no prefilled WhatsApp link). Errors (member not found,
+    // rate-limited) stay in this modal's error box, renew-modal style.
+    openReissueOtpModal(memberId, memberName) {
+      const bodyHtml =
+        `<div style="display:grid;gap:16px;font-size:14px;color:#334155;">` +
+        `<div id="pf-reissue-otp-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>` +
+        `<p style="margin:0;">This issues a new login OTP for <strong>${this.escapeHtml(memberName)}</strong>. The OTP is valid for 7 days, and the previous OTP stops working as soon as the new one is issued.</p>` +
+        `<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">` +
+        `<button type="button" id="pf-reissue-otp-back-btn" style="padding:10px 16px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Go back</button>` +
+        `<button type="button" id="pf-reissue-otp-confirm-btn" style="padding:10px 16px;border:none;background:#047857;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Re-issue OTP</button>` +
+        `</div>` +
+        `</div>`;
+
+      this.openModal('Re-issue login OTP', bodyHtml);
+
+      document.getElementById('pf-reissue-otp-back-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        this.closeModal();
+      });
+
+      document.getElementById('pf-reissue-otp-confirm-btn').addEventListener('click', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('pf-reissue-otp-confirm-btn');
+        const errBox = document.getElementById('pf-reissue-otp-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Issuing...';
+        try {
+          const result = await window.PulseFit.reissueMemberOtp(memberId);
+          const otp = (result && result.otp) || '';
+          const expiresAt = result && result.otp_expires_at ? new Date(result.otp_expires_at) : null;
+          const expiryText = expiresAt && !isNaN(expiresAt)
+            ? expiresAt.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+            : 'in 7 days';
+          const daysLeft = expiresAt && !isNaN(expiresAt)
+            ? Math.max(1, Math.ceil((expiresAt - Date.now()) / 86400000))
+            : 7;
+          const waText =
+            'Hi ' + memberName + ', your new PulseFit login OTP is ' + otp + '.' +
+            ' It is valid until ' + expiryText + '.' +
+            ' Sign in with this OTP, then set a new password.';
+          this.closeModal();
+          this.openModal(
+            'New login OTP issued',
+            '<div style="display:grid;gap:14px;font-size:14px;color:#334155;">' +
+            '<p style="margin:0;">Share this OTP with <strong>' + this.escapeHtml(memberName) + '</strong> on WhatsApp. The previous OTP no longer works.</p>' +
+            '<div><p style="margin:0 0 6px;font-size:13px;font-weight:600;color:#334155;">Login OTP</p>' +
+            '<div style="display:flex;gap:8px;align-items:stretch;">' +
+            '<code id="pf-reissue-otp-value" style="flex:1;padding:12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font-size:20px;font-weight:700;letter-spacing:2px;text-align:center;color:#0f172a;overflow-wrap:anywhere;">' + this.escapeHtml(otp) + '</code>' +
+            '<button type="button" id="pf-copy-otp-btn" style="padding:10px 14px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;white-space:nowrap;">Copy OTP</button>' +
+            '</div></div>' +
+            '<p style="margin:0;font-size:13px;color:#475569;">Valid for ' + daysLeft + ' day' + (daysLeft === 1 ? '' : 's') + ', until <strong>' + this.escapeHtml(expiryText) + '</strong>.</p>' +
+            '<button type="button" id="pf-copy-wa-btn" style="padding:11px;background:#25d366;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Copy WhatsApp message</button>' +
+            '</div>'
+          );
+          const armCopy = (btnId, text, doneLabel) => {
+            const copyBtn = document.getElementById(btnId);
+            if (!copyBtn) return;
+            copyBtn.addEventListener('click', async () => {
+              const original = copyBtn.textContent;
+              try {
+                await this.copyTextToClipboard(text);
+                copyBtn.textContent = doneLabel;
+              } catch (err) {
+                copyBtn.textContent = 'Copy failed — select the text manually';
+              }
+              setTimeout(() => { copyBtn.textContent = original; }, 2000);
+            });
+          };
+          armCopy('pf-copy-otp-btn', otp, 'Copied!');
+          armCopy('pf-copy-wa-btn', waText, 'Copied!');
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Re-issue OTP';
+        }
       });
     }
 

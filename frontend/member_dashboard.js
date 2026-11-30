@@ -101,9 +101,22 @@
       if (!user) return;
       // H7: a temporary password must be changed before any dashboard
       // use — send the user back to the change-password screen.
-      if (await window.PulseFit.mustChangePassword()) {
-        window.location.replace('./index.html?change_password=1');
-        return;
+      // N1: the profiles read itself can fail with 403
+      // password_change_required when the flag was set after this
+      // session started — same redirect, not a blank dashboard.
+      try {
+        if (await window.PulseFit.mustChangePassword()) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+      } catch (err) {
+        if (window.PulseFit.isPasswordChangeRequired(err)) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+        // Any other profiles-read failure: proceed (old behaviour —
+        // 'unknown' means 'no forced change'); the login flow itself
+        // still enforces the flag.
       }
       await this.loadPortalData();
       this.bindActions();

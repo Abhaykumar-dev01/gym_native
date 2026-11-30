@@ -28,6 +28,14 @@
   //      Try again in X." (retry_after_ms when present); 403 locked ->
   //      the locked message with locked_until; 401 -> generic
   //      "Invalid email or password." (never distinguishes).
+  //      N1: 403 for an expired registration OTP -> the backend's
+  //      "Your login OTP has expired..." message, shown on the
+  //      sign-in form (the user stays on the login page; the owner
+  //      re-issues the OTP from the owner dashboard). 403
+  //      password_change_required from a signed-in session (a stale
+  //      session from before the flag was set) -> the
+  //      change-password screen, never a dashboard (see
+  //      checkExistingSession()).
   //
   // "Remember me" (L6): the checkbox is read at sign-in time and passed
   // to PulseFit.setRememberMe(); unchecked (default) keeps the session
@@ -217,6 +225,21 @@
       return window.PulseFit.signIn(email, password);
     }
 
+    // N1: true when sign-in was rejected because the registration
+    // (login) OTP has expired. The backend contract names no error
+    // code for this, only the 403 message ("Your login OTP has
+    // expired..."), so match the code when present and fall back to
+    // the message text. The code (err.code) is attached by the api()
+    // wrapper in supabase-client.js.
+    isOtpExpiredError(err) {
+      if (!err) return false;
+      if (err.code === 'otp_expired') return true;
+      if (err.details && err.details.code === 'otp_expired') return true;
+      const msg =
+        (err.details && (err.details.message || err.details.error)) || err.message || '';
+      return /otp/i.test(msg) && /expir/i.test(msg);
+    }
+
     // C1 error mapping. err.status / err.details are attached by the
     // api() wrapper in supabase-client.js.
     loginErrorMessage(err) {
@@ -233,6 +256,16 @@
         return 'Too many attempts. Please try again later.';
       }
       if (err && err.status === 403) {
+        // N1: expired registration OTP — show the backend's message
+        // (it names the OTP explicitly), not the locked-account
+        // message. The user stays on the sign-in form; the owner
+        // re-issues a fresh OTP from the owner dashboard.
+        if (this.isOtpExpiredError(err)) {
+          const backendMsg =
+            (err.details && (err.details.message || err.details.error)) || '';
+          if (/otp/i.test(backendMsg) && /expir/i.test(backendMsg)) return backendMsg;
+          return 'Your login OTP has expired. Ask your gym owner to re-issue a new login OTP.';
+        }
         const lockedUntil = err.details && (err.details.locked_until || err.details.lockedUntil);
         if (lockedUntil) {
           return (
@@ -433,7 +466,22 @@
         }
         // H7: also enforce on a plain revisit — a signed-in user whose
         // flag is still set must change the password before any dashboard.
-        if (await window.PulseFit.mustChangePassword()) {
+        // N1: the profiles read itself can fail with 403
+        // password_change_required when the flag was set after this
+        // session started (a stale session) — route to the
+        // change-password screen, never to a dashboard.
+        let mustChange = false;
+        try {
+          mustChange = await window.PulseFit.mustChangePassword();
+        } catch (err) {
+          if (window.PulseFit.isPasswordChangeRequired(err)) {
+            this.pendingUser = user;
+            this.showChangePasswordScreen();
+            return;
+          }
+          throw err;
+        }
+        if (mustChange) {
           this.pendingUser = user;
           this.showChangePasswordScreen();
           return;

@@ -5,6 +5,9 @@
 // storage (registration + profile update), and the forgot-password /
 // reset-password flows in _shared/login_flow.ts. All DB access goes
 // through the in-memory fake Supabase client (see test_fake.ts).
+// N1 coverage: registration-OTP expiry (TTL + persisted value),
+// login rejection of an expired OTP, nightly neutralisation,
+// staff re-issue, and server-side forced-password-change enforcement.
 
 import {
   assert,
@@ -12,20 +15,33 @@ import {
   assertMatch,
   assertRejects,
 } from "@std/assert";
+import bcrypt from "bcryptjs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { generateRegistrationOtp, sha256Hex } from "./crypto.ts";
 import {
   createMemberWithMembership,
+  executeNightlyJob,
   getRecentWhatsappMessages,
+  getRegistrationOtpTtlSeconds,
   redactWhatsappPassword,
+  reissueMemberOtp,
   updateMemberProfile,
   validateDateOfBirth,
+  REGISTRATION_OTP_TTL_SECONDS_DEFAULT,
 } from "./service.ts";
 import {
+  enforceNoPendingPasswordChange,
+  getProfileByAuthUserId,
+  verifyPassword,
+} from "./auth.ts";
+import {
+  EXPIRED_OTP_ERROR,
   GENERIC_FORGOT_PASSWORD_ERROR,
   RESET_TOKEN_TTL_SECONDS,
   issuePasswordResetToken,
+  processChangePassword,
   processForgotPassword,
+  processLogin,
   processResetPassword,
   verifyPasswordResetToken,
 } from "./login_flow.ts";
@@ -54,7 +70,11 @@ async function forgotFixture(): Promise<FakeClient> {
     profiles: [{
       id: AUTH_USER_ID,
       member_id: MEMBER_ID,
+      // N1: the fixture member is still on their (already expired)
+      // registration OTP — the reset/change tests prove both markers
+      // are cleared by a successful password change.
       must_change_password: true,
+      otp_expires_at: new Date(Date.now() - 60_000).toISOString(),
     }],
     login_attempts: [],
   });
@@ -322,6 +342,8 @@ Deno.test("reset-password: valid token updates the password and clears must_chan
   assertEquals(db.adminCalls[0].id, AUTH_USER_ID);
   assertEquals(db.adminCalls[0].attrs.password, "NewPass123!");
   assertEquals(db.table("profiles")[0].must_change_password, false);
+  // N1: the reset also clears the OTP expiry (both markers, not just the flag).
+  assertEquals(db.table("profiles")[0].otp_expires_at, null);
   await assertRejects(
     () => processResetPassword(service, reset_token, "short"),
     ApiError,
@@ -375,4 +397,284 @@ Deno.test("reset-password: token for a member with no profiles row is rejected g
     "Invalid or expired reset token.",
   );
   assertEquals(db.adminCalls.length, 0);
+});
+
+// --- N1: registration-OTP expiry (TTL + persistence) ---
+
+Deno.test("OTP TTL: default 604800s (7 days), env REGISTRATION_OTP_TTL_SECONDS overrides, bad values fall back", () => {
+  assertEquals(REGISTRATION_OTP_TTL_SECONDS_DEFAULT, 604800);
+  assertEquals(getRegistrationOtpTtlSeconds(), 604800);
+  Deno.env.set("REGISTRATION_OTP_TTL_SECONDS", "3600");
+  try {
+    assertEquals(getRegistrationOtpTtlSeconds(), 3600);
+  } finally {
+    Deno.env.delete("REGISTRATION_OTP_TTL_SECONDS");
+  }
+  for (const bad of ["not-a-number", "0", "-5", ""]) {
+    Deno.env.set("REGISTRATION_OTP_TTL_SECONDS", bad);
+    try {
+      assertEquals(getRegistrationOtpTtlSeconds(), 604800);
+    } finally {
+      Deno.env.delete("REGISTRATION_OTP_TTL_SECONDS");
+    }
+  }
+});
+
+Deno.test("registration OTP expiry: persisted on the profile (~7 days); supplied password leaves it NULL", async () => {
+  const planBranch = {
+    membership_plans: [{ _id: PLAN_ID, name: "Annual Pro", price: 15000, duration_type: "annual", features: {} }],
+    gym_branches: [{ _id: BRANCH_ID, name: "Gomti Nagar Flagship" }],
+  };
+  // No password supplied -> OTP, expiry persisted on the profiles row.
+  const db = new FakeClient({ ...planBranch, members: [], memberships: [], invoices: [], whatsapp_messages: [] });
+  const result = await createMemberWithMembership(db as unknown as SupabaseClient, {
+    full_name: "Test Member",
+    email: "otp-expiry@gym.com",
+    phone: PHONE,
+    plan_id: PLAN_ID,
+    home_branch_id: BRANCH_ID,
+    fitness_profile: { goal: "General Fitness" },
+  });
+  assertEquals(db.table("profiles").length, 1);
+  const profile = db.table("profiles")[0];
+  assertEquals(profile.member_id, result.member_id);
+  assertEquals(profile.must_change_password, true);
+  const ttlMs = new Date(profile.otp_expires_at as string).getTime() - Date.now();
+  assert(ttlMs > 604800000 - 60_000 && ttlMs <= 604800000, `expiry should be ~7 days out, got ${ttlMs}ms`);
+  // Supplied password -> no OTP, no expiry.
+  const db2 = new FakeClient({ ...planBranch, members: [], memberships: [], invoices: [], whatsapp_messages: [] });
+  await createMemberWithMembership(db2 as unknown as SupabaseClient, {
+    full_name: "Test Member 2",
+    email: "supplied@gym.com",
+    phone: "9123456789",
+    password: "SuppliedPass1!",
+    plan_id: PLAN_ID,
+    home_branch_id: BRANCH_ID,
+    fitness_profile: { goal: "General Fitness" },
+  });
+  assertEquals(db2.table("profiles").length, 1);
+  assertEquals(db2.table("profiles")[0].otp_expires_at, null);
+});
+
+// --- N1: login rejection of an expired OTP ---
+
+function fakeAnon(
+  signInImpl: (args: { email: string; password: string }) => Promise<unknown>,
+): SupabaseClient {
+  return { auth: { signInWithPassword: signInImpl } } as unknown as SupabaseClient;
+}
+
+function anonSuccess(): SupabaseClient {
+  return fakeAnon(() => Promise.resolve({
+    data: {
+      session: { access_token: "access-123", refresh_token: "refresh-456" },
+      user: { id: AUTH_USER_ID, email: "member@gym.com" },
+    },
+    error: null,
+  }));
+}
+
+async function loginFixture(otpExpiresAt: string | null): Promise<FakeClient> {
+  const emailHash = await sha256Hex("member@gym.com");
+  return new FakeClient({
+    members: [{ _id: MEMBER_ID, email_hash: emailHash, auth: { failed_attempts: 0, locked_until: null } }],
+    service_providers: [],
+    profiles: [{
+      id: AUTH_USER_ID,
+      role: "member",
+      permissions: {},
+      member_id: MEMBER_ID,
+      provider_id: null,
+      branch_ids: [],
+      must_change_password: true,
+      otp_expires_at: otpExpiresAt,
+    }],
+    login_attempts: [],
+  });
+}
+
+Deno.test("login: expired registration OTP -> 403, no session is returned", async () => {
+  const db = await loginFixture(new Date(Date.now() - 60_000).toISOString());
+  let err: unknown;
+  try {
+    await processLogin(db as unknown as SupabaseClient, anonSuccess(), "member@gym.com", "123456", IP);
+  } catch (e) {
+    err = e;
+  }
+  assertEquals((err as ApiError).statusCode, 403);
+  assertEquals((err as ApiError).message, EXPIRED_OTP_ERROR);
+  assertEquals((err as ApiError).details?.code, "otp_expired");
+});
+
+Deno.test("login: unexpired OTP signs in fine", async () => {
+  const db = await loginFixture(new Date(Date.now() + 60 * 60 * 1000).toISOString());
+  const result = await processLogin(db as unknown as SupabaseClient, anonSuccess(), "member@gym.com", "123456", IP);
+  assertEquals(result.access_token, "access-123");
+  assertEquals(result.refresh_token, "refresh-456");
+});
+
+Deno.test("login: must-change flag with NULL OTP expiry (owner-supplied password) signs in fine", async () => {
+  const db = await loginFixture(null);
+  const result = await processLogin(db as unknown as SupabaseClient, anonSuccess(), "member@gym.com", "SuppliedPass1!", IP);
+  assertEquals(result.access_token, "access-123");
+});
+
+// --- N1: clearing on password change ---
+
+Deno.test("change-password: clears BOTH must_change_password and otp_expires_at", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  assertEquals(await processChangePassword(service, AUTH_USER_ID, "NewPass123!"), { ok: true });
+  assertEquals(db.table("profiles")[0].must_change_password, false);
+  assertEquals(db.table("profiles")[0].otp_expires_at, null);
+});
+
+// --- N1: nightly neutralisation ---
+
+Deno.test("nightly: expired OTP accounts get an unusable Auth password; unexpired / no-expiry untouched; count recorded", async () => {
+  const EXPIRED_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const VALID_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const NOEXPIRY_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const CHANGED_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const db = new FakeClient({
+    memberships: [],
+    members: [],
+    gym_usage_logs: [],
+    invoices: [],
+    platform_analytics: [],
+    api_audit_logs: [],
+    profiles: [
+      { id: EXPIRED_ID, must_change_password: true, otp_expires_at: new Date(Date.now() - 60_000).toISOString() },
+      { id: VALID_ID, must_change_password: true, otp_expires_at: new Date(Date.now() + 60_000).toISOString() },
+      { id: NOEXPIRY_ID, must_change_password: true, otp_expires_at: null },
+      // Flag already cleared (password changed): expired timestamp is stale, not an OTP.
+      { id: CHANGED_ID, must_change_password: false, otp_expires_at: new Date(Date.now() - 60_000).toISOString() },
+    ],
+  });
+  const result = await executeNightlyJob(db as unknown as SupabaseClient);
+  assertEquals(result.expired_otps_neutralised, 1);
+  assertEquals(db.adminCalls.length, 1);
+  assertEquals(db.adminCalls[0].id, EXPIRED_ID);
+  // Unusable password: 32 random bytes as 64 hex chars, never the OTP.
+  assertMatch(db.adminCalls[0].attrs.password as string, /^[0-9a-f]{64}$/);
+});
+
+// --- N1: staff re-issue ---
+
+async function reissueFixture(): Promise<{ db: FakeClient; oldOtp: string }> {
+  const oldOtp = "111111";
+  const oldHash = await bcrypt.hash(oldOtp, 10);
+  const db = new FakeClient({
+    members: [{
+      _id: MEMBER_ID,
+      auth: {
+        password_hash: oldHash,
+        failed_attempts: 4,
+        locked_until: new Date(Date.now() - 60_000).toISOString(),
+      },
+    }],
+    profiles: [{
+      id: AUTH_USER_ID,
+      member_id: MEMBER_ID,
+      must_change_password: true,
+      otp_expires_at: new Date(Date.now() - 60_000).toISOString(),
+    }],
+    login_attempts: [],
+  });
+  return { db, oldOtp };
+}
+
+Deno.test("reissue: fresh OTP, new expiry, old OTP dead, lockout reset, no rate-limit row on success", async () => {
+  const { db, oldOtp } = await reissueFixture();
+  const service = db as unknown as SupabaseClient;
+  const result = await reissueMemberOtp(service, MEMBER_ID, IP);
+  assertEquals(result.ok, true);
+  assertMatch(result.otp, /^\d{6}$/);
+  assert(result.otp !== oldOtp);
+  const ttlMs = new Date(result.otp_expires_at).getTime() - Date.now();
+  assert(ttlMs > 604800000 - 60_000 && ttlMs <= 604800000, `re-issued expiry should be ~7 days out, got ${ttlMs}ms`);
+  // Auth password changed to the NEW otp (old OTP dead), exactly once.
+  assertEquals(db.adminCalls.length, 1);
+  assertEquals(db.adminCalls[0].id, AUTH_USER_ID);
+  assertEquals(db.adminCalls[0].attrs.password, result.otp);
+  // Legacy bcrypt hash now verifies the new OTP, not the old one.
+  const memberAuth = db.table("members")[0].auth as Record<string, unknown>;
+  assertEquals(await verifyPassword(result.otp, memberAuth.password_hash as string), true);
+  assertEquals(await verifyPassword(oldOtp, memberAuth.password_hash as string), false);
+  // Lockout counters reset (staff-initiated fresh credential).
+  assertEquals(memberAuth.failed_attempts, 0);
+  assertEquals(memberAuth.locked_until, null);
+  // Profile: fresh expiry persisted, forced-change flag kept on.
+  assertEquals(db.table("profiles")[0].otp_expires_at, result.otp_expires_at);
+  assertEquals(db.table("profiles")[0].must_change_password, true);
+  // Success consumes no rate-limit budget.
+  assertEquals(db.table("login_attempts").length, 0);
+});
+
+Deno.test("reissue: unknown member and member with no login account are 404, not 500", async () => {
+  const { db } = await reissueFixture();
+  const service = db as unknown as SupabaseClient;
+  await assertRejects(
+    () => reissueMemberOtp(service, "99999999-9999-4999-8999-999999999999", IP),
+    ApiError,
+    "Member not found.",
+  );
+  const noProfile = new FakeClient({
+    members: [{ _id: MEMBER_ID, auth: { password_hash: "x", failed_attempts: 0, locked_until: null } }],
+    profiles: [],
+    login_attempts: [],
+  });
+  await assertRejects(
+    () => reissueMemberOtp(noProfile as unknown as SupabaseClient, MEMBER_ID, IP),
+    ApiError,
+    "Member has no login account.",
+  );
+  // Both failures consumed one reissue-otp budget row each.
+  assertEquals(db.table("login_attempts").length, 1);
+  assertEquals(db.table("login_attempts")[0].purpose, "reissue-otp");
+  assertEquals(noProfile.table("login_attempts").length, 1);
+});
+
+Deno.test("reissue: 5 failures in the window -> 429", async () => {
+  const { db } = await reissueFixture();
+  db.store.login_attempts = [1, 2, 3, 4, 5].map(() => attemptRow(IP, "reissue-otp", 60_000));
+  let err: unknown;
+  try {
+    await reissueMemberOtp(db as unknown as SupabaseClient, MEMBER_ID, IP);
+  } catch (e) {
+    err = e;
+  }
+  assertEquals((err as ApiError).statusCode, 429);
+  assertMatch((err as ApiError).message, /Too many OTP re-issue attempts/);
+  // A 429 itself is never recorded.
+  assertEquals(db.table("login_attempts").length, 5);
+});
+
+// --- N1: server-side enforcement ---
+
+Deno.test("enforcement: must-change caller 403s with password_change_required; exempt + cleared pass", async () => {
+  const db = await forgotFixture();
+  const service = db as unknown as SupabaseClient;
+  const profile = await getProfileByAuthUserId(service, AUTH_USER_ID);
+  // getProfileByAuthUserId carries the OTP expiry onto the profile.
+  assert(profile.otp_expires_at !== null && profile.otp_expires_at !== undefined);
+  assertEquals(profile.must_change_password, true);
+  let err: unknown;
+  try {
+    enforceNoPendingPasswordChange(profile);
+  } catch (e) {
+    err = e;
+  }
+  assertEquals((err as ApiError).statusCode, 403);
+  assertEquals((err as ApiError).message, "Password change required.");
+  assertEquals((err as ApiError).details?.code, "password_change_required");
+  // The change-password exemption passes the same profile through.
+  enforceNoPendingPasswordChange(profile, true);
+  // After a successful password change the flag + expiry are cleared,
+  // so enforcement passes again with no exemption.
+  await processChangePassword(service, AUTH_USER_ID, "NewPass123!");
+  const cleared = await getProfileByAuthUserId(service, AUTH_USER_ID);
+  assertEquals(cleared.must_change_password, false);
+  assertEquals(cleared.otp_expires_at, null);
+  enforceNoPendingPasswordChange(cleared);
 });

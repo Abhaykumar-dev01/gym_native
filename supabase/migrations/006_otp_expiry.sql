@@ -1,0 +1,36 @@
+-- PulseFit — migration 006: otp_expires_at on profiles (registration OTP expiry)
+-- Run after 002_rls.sql (the profiles table must exist). Safe to re-run:
+-- the ALTER uses IF NOT EXISTS.
+--
+-- N1 (audit fix): registration OTPs never expired. The OTP a member is
+-- registered with is their temporary Auth password (see
+-- supabase/functions/register-member and _shared/login_flow.ts); until
+-- now nothing recorded when that OTP stopped being valid, so a leaked
+-- registration OTP stayed usable indefinitely. This column records the
+-- deadline; the login Edge Function enforces it (rejects a login with
+-- an expired OTP) and the member must use the forgot-password flow
+-- instead. The OTP value itself is NOT stored here — only its expiry.
+--
+--   otp_expires_at timestamptz, nullable:
+--     * set (non-NULL) — the profile's current password is a
+--       registration OTP, valid only until this timestamp;
+--     * NULL — no OTP expiry applies, e.g. owner-supplied passwords and
+--       seeded env-password accounts (owner/staff/kiosk seeds), and any
+--       profile whose password was set by the user themselves.
+--   Cleared (set back to NULL) together with must_change_password when
+--   the user changes their password; the change-password / reset flows
+--   own that write, this migration only adds the column.
+--
+-- No RLS policy changes: the column rides on the existing profiles
+-- policies in 002_rls.sql (profiles_owner_all, profiles_select_own —
+-- neither mentions individual columns, and profiles writes go through
+-- service_role Edge Functions, which bypass RLS). The RPC layer reads
+-- profiles through SECURITY DEFINER helpers, so it sees the column
+-- regardless of RLS.
+--
+-- MIGRATION ORDER: 002 first (profiles must exist). Independent of
+-- 003/004/005 — no function or table in this file references them.
+
+-- 1) otp_expires_at — deadline for a registration OTP password.
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS otp_expires_at timestamptz;

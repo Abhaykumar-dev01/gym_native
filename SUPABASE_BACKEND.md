@@ -161,8 +161,10 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
    audit helper need them). RLS enabled with no policies (deny-all).
 3. `supabase/migrations/002_rls.sql` — `profiles` table + RLS on all 19
    tables (62 policies) + least-privilege grants.
-4. `supabase/migrations/003_rpc.sql` — 14 RPC functions.
-5. `supabase/migrations/004_cron.sql` — **after** deploying functions
+4. `supabase/migrations/006_otp_expiry.sql` — `profiles.otp_expires_at`
+   (registration OTP expiry; NULL = no expiry).
+5. `supabase/migrations/003_rpc.sql` — 14 RPC functions.
+6. `supabase/migrations/004_cron.sql` — **after** deploying functions
    (see 3d): fill in `<PROJECT_REF>` and `<NIGHTLY_JOB_SECRET>`, then run.
 
 ### 3c. Deploy the Edge Functions
@@ -190,6 +192,7 @@ npx supabase functions deploy seed qr-checkin qr-payload register-member \
 | `SEED_STAFF_PASSWORD` | 8+ chars — staff login password |
 | `SEED_MEMBER_PASSWORD` | 8+ chars — member login password |
 | `INVOICE_LINK_SECRET` | Optional — HMAC key for invoice links (falls back to `ENCRYPTION_KEY`) |
+| `REGISTRATION_OTP_TTL_SECONDS` | Optional — registration OTP lifetime in seconds (default 604800 = 7 days) |
 | `PUBLIC_URL` | `https://<ref>.supabase.co` — invoice links point here |
 | `FRONTEND_URL` | Your frontend URL — CORS origin for functions |
 | `NIGHTLY_JOB_SECRET` | Random string — `x-nightly-secret` header for the nightly job (optional; without it only the service_role key can trigger it) |
@@ -290,9 +293,13 @@ the caps to 8 GB / 250 GB egress.
     verification on.
 18. **Registration uses a 6-digit OTP** (`crypto.getRandomValues`,
     100000–999999) as the temporary Auth password when the owner leaves
-    the password blank; no expiry, valid until first login + reset. The
-    WhatsApp message carries `Your login OTP:` (redacted at rest); a
-    staff-supplied password is used as-is instead.
+    the password blank; **expires in 7 days** (`REGISTRATION_OTP_TTL_SECONDS`,
+    default 604800) — login with an expired OTP is rejected (403
+    `otp_expired`) and the nightly job randomises the Auth password of
+    expired OTP accounts. The owner can re-issue a fresh OTP from the
+    member row (`CMD_REISSUE_MEMBER_OTP`). The WhatsApp message carries
+    `Your login OTP:` (redacted at rest); a staff-supplied password is
+    used as-is instead (no expiry).
 19. **Forgot password is phone + date of birth** (no email):
     `members.fitness_profile.date_of_birth` ("YYYY-MM-DD") is the
     recovery credential; the reset token is a stateless 15-minute HMAC
@@ -303,6 +310,21 @@ the caps to 8 GB / 250 GB egress.
 20. **DOB lives in `fitness_profile`** (jsonb, no migration);
     validated strictly (real calendar date, in the past, Asia/Kolkata
     "today").
+21. **Forced password change is enforced server-side**: any
+    authenticated Edge Function call (`getCallerProfile`) or RPC
+    (`_rpc_profile()`) with `must_change_password` set returns 403
+    `password_change_required`, except the change-password action itself
+    and the audit-log telemetry function. The frontend routes that 403
+    to the existing change-password screen. Direct PostgREST table reads
+    are NOT covered (see AUDIT.md §13).
+22. **OTP re-issue**: staff with `can_manage_billing` can re-issue a
+    fresh OTP from the owner dashboard member row
+    (`CMD_REISSUE_MEMBER_OTP`, rate-limited 5/15 min/IP); the old OTP
+    dies, expiry refreshes to now + 7 days, lockout resets.
+23. **Nightly job neutralises expired OTPs**
+    (`expired_otps_neutralised` in the summary): profiles flagged with
+    an expired OTP get a random unusable Auth password, so the direct
+    grant dies within 24h of expiry.
 
 ## 6. Honest limitations — what was NOT verified
 
