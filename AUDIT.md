@@ -475,3 +475,22 @@ User-requested change, implemented after the §9 patch. OTP replaces the random 
 - `Q_MEMBER_PORTAL` returning `fitness_profile.date_of_birth`; profile DOB edit round-trip.
 - Sign-out buttons live on all three dashboards (redirect to `./index.html`, session cleared).
 - Schema risk checked statically, not live: `supabase/migrations/005_login_attempts.sql:36` defines `purpose text NOT NULL DEFAULT 'login'` with **no CHECK constraint**, so `'forgot-password'` is accepted as written — no migration needed.
+
+---
+
+## 11. Independent re-audit (2026-12-01) — branch `postgres-supabase` @ `74d4b967`
+
+Four independent readers (SQL/RLS, RPC, Edge Functions, frontend/secrets) re-read the current code fresh, using the original audit only as a checklist; the §9/§10 patch records were not treated as evidence. The coordinator re-ran the test suite and spot-verified the two Highs and the Medium reopeneds. Tree confirmed identical to the branch head (no drift). Full document: `workspace/goals/gym-management-app-for-local-gyms/files/pulsefit-supabase-audit-deploy/pulsefit-supabase-security-audit-v2.md`.
+
+**Verdict: DEPLOY WITH CONDITIONS.** No Critical remains; the core holds (RLS genuinely role-gated, check-in contract works on all three paths, no secret in code). But two Highs share one attack surface (unauthenticated password guessing) and six Mediums remain. Conditions: (1) fix the two Highs — OTP expiry + server-side `must_change_password` enforcement, and close or verify the direct-grant path; (2) fix the credential/PII Mediums — resend redaction and messages scoping; (3) fix or explicitly accept the rest. Until then: staging/throwaway project only.
+
+**Counts — original 42: 32 fixed, 10 partial, 0 fully reopened.** Partials: C1 (High residual), H5 (Low), H6 (Medium), H7 (Medium), H10 (Medium), M1 (Low), M3 (Low), M4 (Medium), M5 (Medium), L4 (Low). **New findings: 1 High, 1 Medium, 13 Low, 1 Info.**
+
+- **N1 (High) — registration OTP never expires; forced change is frontend-only.** No expiry field anywhere (`crypto.ts:125-139` comment states it); `must_change_password` is returned with the session but never enforced server-side (only read in `auth.ts:84, 100`, enforced in `frontend/login.js:276, 436`). An OTP holder can sign in directly and use the app indefinitely.
+- **N2 (Medium) — forgot/reset token replayable in-window; reset-password un-rate-limited.** Token is stateless (`login_flow.ts:175-183` admits it); `login/index.ts:98-103` has no rate limit on `reset-password`; DOB is low-entropy behind a per-IP bucket only.
+- **Reopened Mediums:** C1 — direct GoTrue password grant bypasses the login function (zero Auth-hook/grant controls in `config.toml`); H6 — RPC failure rows never exist in-DB, frontend-only out-of-band logging; H7 — `resendWhatsappMessage` rebuilds the URL from the unredacted stored message (`service.ts:290`) and persists it (`:295-297`); H10 — successes never rate-limited, success-vs-failure is the oracle, remote mass check-in feasible; M4 — GET recent-messages unscoped (`messages/index.ts:53-67`); M5 — all races except duplicate check-in preserved.
+- **New Lows (13):** N3 `_caller_has_perm` boolean cast (`002:157-163`); N4 `login_attempts` no pruning; N5 anon `q_kiosk_live` query un-rate-limited; N6 staff RPCs never check role; N7 corrupt `branch_ids` 500s (`003:222`); N8 phone in `whatsapp_url`; N9 `.gitignore` no `.env*` coverage; N10 stale remembered refresh token survives Remember-me off / sign-out; N11 no client-side DOB sanity check; N12 owner-typed passwords min 6 chars; N13 seed still assigns `branch_ids` to member/kiosk profiles; N14 no defensive `REVOKE`, broad `profiles` grant; N15 DOB in `q_all_members` `fitness_profile` (confirm intended). **N16 (Info):** demo avatars from `randomuser.me`.
+
+**Verification (coordinator):** `deno check` PASS · `deno lint` clean (27 files) · `deno test` **57 passed, 0 failed** (in-memory fake client, not a live DB) · `node --check` on all frontend JS PASS. Counts re-verified: 62 policies, 20/20 tables with RLS, 14 `q_*` RPCs, 11 Edge Functions.
+
+**Still not verified live:** everything in the v2 doc's "Not verified live" section — migrations on real Postgres, as-role tests, login round-trip + lockout + direct-grant behaviour and GoTrue platform throttling, OTP registration live, forgot-password round-trip, QR check-in on all three paths, invoice rendering/expiry, first cron run, gateway `verify_jwt` behaviour, client-IP detection behind Supabase's edge, the `net.http_collect_response` column-shape assumption.
