@@ -1,5 +1,5 @@
 (function () {
-  const API_BASE_URL = 'http://localhost:3000/api';
+  // API access is via window.PulseFit (supabase-client.js) - no local base URL.
 
   const WORKSPACE_ROUTES = {
     member: '../member_dashboard.html',
@@ -69,15 +69,9 @@
 
 
     async postLogin(email, password, userType = null) {
-      const response = await fetch(API_BASE_URL + '/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ email, password, userType })
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Authentication failed.');
-      return data.user;
+      // Was POST /api/auth/login; now Supabase Auth. userType is unused -
+      // the role comes from the user's metadata (see supabase-client.js).
+      return window.PulseFit.signIn(email, password);
     }
 
     async authenticate() {
@@ -118,14 +112,9 @@
 
     async checkExistingSession() {
       try {
-        const res = await fetch(API_BASE_URL + '/auth/me', {
-          credentials: 'include'
-        });
-        if (res.ok) {
-          const { user } = await res.json();
-          if (user) {
-            window.location.replace(this.resolveRouteForUser(user));
-          }
+        const user = await window.PulseFit.currentUser();
+        if (user) {
+          window.location.replace(this.resolveRouteForUser(user));
         }
       } catch {}
     }

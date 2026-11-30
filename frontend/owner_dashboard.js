@@ -1,18 +1,17 @@
 (function () {
   class PulseFitPortalClient {
-    constructor(apiBaseUrl = window.PULSEFIT_API_URL || 'http://localhost:3000/api') {
-      this.apiBaseUrl = apiBaseUrl;
+    constructor() {
+      // API access is via window.PulseFit (supabase-client.js).
       this.currentUser = null;
     }
 
     async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = '/index.html' } = {}) {
       try {
-        const res = await fetch(this.apiBaseUrl + '/auth/me', { credentials: 'include' });
-        if (!res.ok) {
+        const user = await window.PulseFit.currentUser();
+        if (!user) {
           window.location.replace(redirectUrl);
           return null;
         }
-        const { user } = await res.json();
 
         if (requiredUserType && user.userType !== requiredUserType) {
           window.location.replace(redirectUrl);
@@ -31,38 +30,19 @@
       }
     }
 
+    // Was POST /api/query - now a PostgREST RPC call via the shared helper.
     async apiQuery(queryCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ queryCode, params })
-      });
-
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Query failed: ' + queryCode);
-      }
-      return payload.data;
+      return window.PulseFit.query(queryCode, params);
     }
 
+    // Was POST /api/command - now the `command` Edge Function (with the
+    // register-member / renew-member special cases) via the shared helper.
     async apiCommand(commandCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ commandCode, params })
-      });
-
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Command failed: ' + commandCode);
-      }
-      return payload.data;
+      return window.PulseFit.command(commandCode, params);
     }
 
     async logout(redirectUrl = '/index.html') {
-      await fetch(this.apiBaseUrl + '/auth/logout', { method: 'POST', credentials: 'include' });
+      await window.PulseFit.signOut().catch(() => {});
       sessionStorage.removeItem('pulsefit_user');
       window.location.replace(redirectUrl);
     }
@@ -276,9 +256,7 @@
       const listEl = document.getElementById('recent-messages-list');
       if (!listEl) return;
       try {
-        const res = await fetch(this.apiBaseUrl + '/messages/recent?limit=20', { credentials: 'include' });
-        if (!res.ok) throw new Error('Could not load messages.');
-        const messages = await res.json();
+        const messages = await window.PulseFit.recentMessages(20);
         if (!Array.isArray(messages) || messages.length === 0) {
           listEl.innerHTML = '<p class="text-sm text-muted-foreground">No messages generated yet. Registration and renewal confirmations will appear here.</p>';
           return;
@@ -318,12 +296,7 @@
         button.textContent = 'Sending...';
       }
       try {
-        const res = await fetch(this.apiBaseUrl + '/messages/' + encodeURIComponent(messageId) + '/resend', {
-          method: 'POST',
-          credentials: 'include'
-        });
-        const payload = await res.json();
-        if (!res.ok) throw new Error(payload.error || 'Resend failed.');
+        const payload = await window.PulseFit.resendMessage(messageId);
         // Open the prefilled chat in this click handler (a user gesture).
         window.open(payload.url, '_blank');
         this.openModal(

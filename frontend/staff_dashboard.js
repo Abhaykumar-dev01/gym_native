@@ -57,19 +57,18 @@
   };
 
   class PulseFitPortalClient {
-    constructor(apiBaseUrl = window.PULSEFIT_API_URL || 'http://localhost:3000/api') {
-      this.apiBaseUrl = apiBaseUrl;
+    constructor() {
+      // API access is via window.PulseFit (supabase-client.js).
       this.currentUser = null;
     }
 
     async enforceAuth({ requiredUserType = null, redirectUrl = '/index.html' } = {}) {
       try {
-        const res = await fetch(this.apiBaseUrl + '/auth/me', { credentials: 'include' });
-        if (!res.ok) {
+        const user = await window.PulseFit.currentUser();
+        if (!user) {
           window.location.replace(redirectUrl);
           return null;
         }
-        const { user } = await res.json();
         if (requiredUserType && user.userType !== requiredUserType) {
           window.location.replace(redirectUrl);
           return null;
@@ -82,43 +81,30 @@
       }
     }
 
+    // Was POST /api/query - now a PostgREST RPC call via the shared helper.
     async apiQuery(queryCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ queryCode, params })
-      });
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Query failed: ' + queryCode);
-      }
-      return payload.data;
+      return window.PulseFit.query(queryCode, params);
     }
 
+    // Was POST /api/command - now the `command` Edge Function via the
+    // shared helper.
     async apiCommand(commandCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ commandCode, params })
-      });
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Command failed: ' + commandCode);
-      }
-      return payload.data;
+      return window.PulseFit.command(commandCode, params);
     }
 
+    // REST Helper - routes the old backend paths to their Supabase
+    // equivalents via the shared helper (see supabase-client.js).
+    // '/kiosk/checkin' here is the STAFF-authenticated scan (the staff
+    // member is signed in), unlike the anonymous kiosk page.
     async callRest(path, options = {}) {
-      const res = await fetch(this.apiBaseUrl + path, {
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-        ...options
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'REST failed: ' + path);
-      return data;
+      if (path === '/kiosk/live') {
+        return window.PulseFit.kioskLive();
+      }
+      if (path === '/kiosk/checkin') {
+        const body = options.body ? JSON.parse(options.body) : {};
+        return window.PulseFit.qrCheckin(body);
+      }
+      throw new Error('Unknown REST path: ' + path);
     }
 
     escapeHtml(str) {
@@ -325,7 +311,7 @@
 
         if (lower === 'end shift') {
           e.preventDefault();
-          await fetch(this.apiBaseUrl + '/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+          await window.PulseFit.signOut().catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
           window.location.replace('/index.html');
           return;

@@ -26,7 +26,7 @@
  * ============================================================================
  */
 (function () {
-  const API_BASE_URL = 'http://localhost:3000/api';
+  // API access is via window.PulseFit (supabase-client.js) - no local base URL.
 
   class PulseFitKiosk {
     constructor() {
@@ -47,9 +47,9 @@
 
     async loadLiveSummary() {
       try {
-        const res = await fetch(`${API_BASE_URL}/kiosk/live`);
-        if (!res.ok) return;
-        this.kioskData = await res.json();
+        // Anonymous: the kiosk has no sign-in; q_kiosk_live is called with
+        // the anon key only (no Authorization header).
+        this.kioskData = await window.PulseFit.kioskLive();
 
         const branchEl = document.getElementById('kiosk-branch-subtitle');
         if (branchEl && this.kioskData.branch && this.kioskData.branch.name) {
@@ -68,12 +68,8 @@
       const target = document.getElementById('kiosk-qr-code');
       if (!section || !target || !this.kioskData?.branch?._id) return;
       try {
-        const res = await fetch(
-          `${API_BASE_URL}/branches/${this.kioskData.branch._id}/qr-payload`,
-          { credentials: 'include' }
-        );
-        if (!res.ok) throw new Error('QR payload fetch failed');
-        const data = await res.json();
+        // Anonymous (apikey only, no Authorization header).
+        const data = await window.PulseFit.qrPayload(this.kioskData.branch._id);
         if (!data.qr_json || typeof QRCode === 'undefined') return;
         target.innerHTML = '';
         new QRCode(target, {
@@ -305,18 +301,16 @@
       }
 
       try {
-        const res = await fetch(`${API_BASE_URL}/kiosk/checkin`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        // Anonymous kiosk check-in ({auth: false} = apikey only, no
+        // Authorization header); the QR/member credential is the check-in.
+        const data = await window.PulseFit.qrCheckin(
+          {
             member_id: isPhone ? this.memberDigits : `MEM-${this.memberDigits}`,
             branch_id: this.kioskData?.branch?._id,
             activity_type: 'Strength Floor'
-          })
-        });
-
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Check-in failed.');
+          },
+          { auth: false }
+        );
 
         if (data.already_checked_in) {
           const timeStr = new Date(data.checkin_at).toLocaleTimeString([], {
@@ -447,13 +441,9 @@
         e.preventDefault();
         const code = new FormData(e.target).get('pass_code');
         try {
-          const res = await fetch(`${API_BASE_URL}/kiosk/guest-checkin`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pass_code: code })
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Guest pass check-in failed.');
+          // Anonymous; goes through the generic `command` function as
+          // CMD_GUEST_CHECKIN (see supabase-client.js).
+          const data = await window.PulseFit.guestCheckin(code);
           document.querySelector('.pf-kiosk-modal')?.remove();
           this.showBanner(
             `Guest pass verified! Welcome, ${data.guest_name} (${data.pass_code}) ✓`,
