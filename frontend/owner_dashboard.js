@@ -263,8 +263,83 @@
         this.renderRetention(this.retentionData);
         this.renderLatestInvoiceCard(this.invoicesData);
         this.renderPlansManager(this.plansData, canManageBilling);
+        this.loadRecentMessages();
       } catch (err) {
         console.error('[Owner Dashboard] Failed to load metrics:', err);
+      }
+    }
+
+    // Recent WhatsApp messages: joining + renewal confirmations the app
+    // generated. Delivery cannot be confirmed, so each entry carries a
+    // Resend button for when the member never received it.
+    async loadRecentMessages() {
+      const listEl = document.getElementById('recent-messages-list');
+      if (!listEl) return;
+      try {
+        const res = await fetch(this.apiBaseUrl + '/messages/recent?limit=20', { credentials: 'include' });
+        if (!res.ok) throw new Error('Could not load messages.');
+        const messages = await res.json();
+        if (!Array.isArray(messages) || messages.length === 0) {
+          listEl.innerHTML = '<p class="text-sm text-muted-foreground">No messages generated yet. Registration and renewal confirmations will appear here.</p>';
+          return;
+        }
+        listEl.innerHTML = messages.map((m) => {
+          const isRenewal = m.type === 'renewal';
+          const badgeLabel = isRenewal ? 'Renewal' : 'Joining';
+          const badgeStyle = isRenewal
+            ? 'background:#e7f0ff;color:#1d4ed8;'
+            : 'background:#ddf8b4;color:#18321b;';
+          const when = m.created_at
+            ? new Date(m.created_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+            : '';
+          const preview = String(m.message || '').split('\n').slice(0, 2).join(' ');
+          const resentNote = m.resent_count ? ' \u00b7 Resent ' + m.resent_count + 'x' : '';
+          return '<div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px;">' +
+            '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">' +
+            '<div><span style="display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;' + badgeStyle + '">' + badgeLabel + '</span> ' +
+            '<strong style="font-size:14px;">' + this.escapeHtml(m.member_name || '') + '</strong> ' +
+            '<span style="font-size:12px;color:#64748b;">' + this.escapeHtml(m.member_code || '') + '</span></div>' +
+            '<span style="font-size:12px;color:#64748b;white-space:nowrap;">' + this.escapeHtml(when) + '</span></div>' +
+            '<p style="margin:8px 0 0;font-size:13px;line-height:1.5;color:#334155;">' + this.escapeHtml(preview) + '</p>' +
+            '<div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<span style="font-size:12px;color:#64748b;">' + this.escapeHtml(m.invoice_number || '') + this.escapeHtml(resentNote) + '</span>' +
+            '<button type="button" data-resend-message-id="' + this.escapeHtml(m.id) + '" style="padding:8px 12px;background:#25d366;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;">Resend</button>' +
+            '</div></div>';
+        }).join('');
+      } catch (err) {
+        listEl.innerHTML = '<p class="text-sm text-muted-foreground">Could not load recent messages.</p>';
+      }
+    }
+
+    async resendMessage(messageId, button) {
+      if (!messageId) return;
+      if (button) {
+        button.disabled = true;
+        button.textContent = 'Sending...';
+      }
+      try {
+        const res = await fetch(this.apiBaseUrl + '/messages/' + encodeURIComponent(messageId) + '/resend', {
+          method: 'POST',
+          credentials: 'include'
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.error || 'Resend failed.');
+        // Open the prefilled chat in this click handler (a user gesture).
+        window.open(payload.url, '_blank');
+        this.openModal(
+          'Confirmation ready to resend',
+          '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the ' + this.escapeHtml(payload.type === 'renewal' ? 'renewal' : 'joining') + ' confirmation for <strong>' + this.escapeHtml(payload.member_name || '') + '</strong>. If it did not open, tap below.</p>' +
+            '<a href="' +
+            this.escapeHtml(payload.url) +
+            '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+        );
+        await this.loadRecentMessages();
+      } catch (err) {
+        if (button) {
+          button.disabled = false;
+          button.textContent = 'Resend';
+        }
+        this.openModal('Could not resend', '<p style="font-size:14px;line-height:1.6;color:#334155;">' + this.escapeHtml(err.message) + '</p>');
       }
     }
 
@@ -384,13 +459,26 @@
 
         const fd = new FormData(e.target);
         try {
-          await this.apiCommand('CMD_RENEW_MEMBERSHIP', {
+          const result = await this.apiCommand('CMD_RENEW_MEMBERSHIP', {
             member_id: memberId,
             plan_id: fd.get('plan_id'),
             payment_mode: fd.get('payment_mode')
           });
           this.closeModal();
           await this.loadAllMetrics();
+          // Renewal confirmation on WhatsApp: open the prefilled chat in the
+          // same submit handler (a user gesture, so it is not blocked).
+          // If the popup is blocked, the modal below carries the link.
+          if (result && result.whatsapp && result.whatsapp.url) {
+            window.open(result.whatsapp.url, '_blank');
+            this.openModal(
+              'Membership renewed — send the confirmation',
+              '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the renewal message and invoice link. If it did not open, tap below.</p>' +
+                '<a href="' +
+                this.escapeHtml(result.whatsapp.url) +
+                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+            );
+          }
         } catch (err) {
           errBox.textContent = err.message;
           errBox.style.display = 'block';
@@ -903,6 +991,13 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           } else {
             await this.handleFollowUp(followUpBtn);
           }
+        }
+
+        const resendBtn = e.target.closest('[data-resend-message-id]');
+        if (resendBtn) {
+          e.preventDefault();
+          await this.resendMessage(resendBtn.getAttribute('data-resend-message-id'), resendBtn);
+          return;
         }
       });
 

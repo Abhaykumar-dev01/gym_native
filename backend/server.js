@@ -120,7 +120,7 @@ const COMMAND_REGISTRY = {
   CMD_ADD_MEMBER: {
     userType: 'staff',
     permission: 'can_manage_billing',
-    handler: (service, params) => {
+    handler: (service, params, user) => {
       const cleanData = {
         full_name: String(params.full_name || '').trim(),
         email: String(params.email || '').trim().toLowerCase(),
@@ -131,7 +131,8 @@ const COMMAND_REGISTRY = {
         payment_mode: String(params.payment_mode || 'UPI'),
         fitness_profile: {
           goal: params.goal ? String(params.goal).trim() : 'General Fitness'
-        }
+        },
+        created_by: user && user.id
       };
 
       if (!cleanData.full_name || !cleanData.email || cleanData.phone.length < 4 || !cleanData.password) {
@@ -354,7 +355,7 @@ const COMMAND_REGISTRY = {
    CMD_RENEW_MEMBERSHIP: {
     userType: 'staff',
     permission: 'can_manage_billing',
-    handler: (service, params) => {
+    handler: (service, params, user) => {
       if (!ObjectId.isValid(params.member_id) || !ObjectId.isValid(params.plan_id)) {
         const err = new Error('Valid member_id and plan_id are required.');
         err.statusCode = 400;
@@ -365,7 +366,8 @@ const COMMAND_REGISTRY = {
         plan_id: params.plan_id,
         home_branch_id: params.home_branch_id,
         payment_mode: String(params.payment_mode || 'UPI'),
-        auto_renew: params.auto_renew !== undefined ? Boolean(params.auto_renew) : true
+        auto_renew: params.auto_renew !== undefined ? Boolean(params.auto_renew) : true,
+        created_by: user && user.id
       });
     }
   },
@@ -1397,6 +1399,101 @@ attendance_dict: {}
       churned_prev_quarter: churnedPrevQuarter
     };
   }
+  // WhatsApp message log. A wa.me link only prefills WhatsApp, so delivery
+  // can never be confirmed: every record stays 'generated'. The log exists
+  // so a confirmation can be resent when the member says they never got it.
+  async logWhatsappMessage({ member_id, member_code, member_name, phone_digits, type, message, whatsapp_url, invoice_id, invoice_number, created_by }) {
+    const db = this.dbManager.getDB();
+    const now = new Date();
+    const res = await db.collection('whatsapp_messages').insertOne({
+      member_id: member_id ? new ObjectId(member_id) : null,
+      member_code: member_code || '',
+      member_name: member_name || '',
+      phone_digits: phone_digits || '',
+      type,
+      message,
+      whatsapp_url: whatsapp_url || '',
+      invoice_id: invoice_id ? new ObjectId(invoice_id) : null,
+      invoice_number: invoice_number || '',
+      status: 'generated',
+      created_at: now,
+      created_by: created_by ? new ObjectId(created_by) : null,
+      resent_count: 0,
+      last_resent_at: null
+    });
+    return res.insertedId;
+  }
+
+  async getRecentWhatsappMessages({ limit = 20, type = null, member_id = null }) {
+    const db = this.dbManager.getDB();
+    const filter = {};
+    if (type === 'registration' || type === 'renewal') filter.type = type;
+    if (member_id && ObjectId.isValid(member_id)) filter.member_id = new ObjectId(member_id);
+    const records = await db.collection('whatsapp_messages')
+      .find(filter).sort({ created_at: -1 }).limit(limit).toArray();
+    return records.map((r) => ({
+      id: r._id.toString(),
+      member_id: r.member_id ? r.member_id.toString() : null,
+      member_code: r.member_code || '',
+      member_name: r.member_name || '',
+      type: r.type,
+      message: r.message || '',
+      whatsapp_url: r.whatsapp_url || '',
+      invoice_id: r.invoice_id ? r.invoice_id.toString() : null,
+      invoice_number: r.invoice_number || '',
+      status: r.status || 'generated',
+      created_at: r.created_at,
+      resent_count: r.resent_count || 0,
+      last_resent_at: r.last_resent_at || null
+    }));
+  }
+
+  async resendWhatsappMessage(messageIdStr) {
+    const db = this.dbManager.getDB();
+    if (!ObjectId.isValid(messageIdStr)) {
+      const err = new Error('Message not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const record = await db.collection('whatsapp_messages').findOne({ _id: new ObjectId(messageIdStr) });
+    if (!record) {
+      const err = new Error('Message not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    // Rebuild the wa.me link from the stored text and the member's CURRENT
+    // phone. Fall back to the digits stored with the message if the member
+    // is gone or the stored phone cannot be decrypted.
+    let phoneDigits = record.phone_digits || '';
+    if (record.member_id) {
+      const member = await db.collection('members').findOne({ _id: record.member_id });
+      if (member && member.phone_encrypted) {
+        try {
+          const currentPhone = String(this.crypto.decrypt(member.phone_encrypted) || '').replace(/\D/g, '');
+          if (currentPhone) phoneDigits = currentPhone;
+        } catch (_) { /* keep the stored digits */ }
+      }
+    }
+    if (!phoneDigits) throw new Error('No phone number available for this member.');
+    const waDigits = phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits;
+    const url = 'https://wa.me/' + waDigits + '?text=' + encodeURIComponent(record.message || '');
+    const now = new Date();
+    await db.collection('whatsapp_messages').updateOne(
+      { _id: record._id },
+      { $inc: { resent_count: 1 }, $set: { last_resent_at: now, whatsapp_url: url } }
+    );
+    return {
+      id: record._id.toString(),
+      url,
+      message: record.message || '',
+      invoice_number: record.invoice_number || '',
+      member_name: record.member_name || '',
+      member_code: record.member_code || '',
+      type: record.type,
+      resent_count: (record.resent_count || 0) + 1
+    };
+  }
+
 async createMemberWithMembership(data) {
     const db = this.dbManager.getDB();
     const now = new Date();
@@ -1510,6 +1607,23 @@ async createMemberWithMembership(data) {
       `Your invoice: ${invoiceUrl}`
     ].join('\n');
 
+    const whatsappUrl = 'https://wa.me/' + waDigits + '?text=' + encodeURIComponent(whatsappMessage);
+
+    // Keep a record of the confirmation text so it can be resent if the
+    // member never receives it. Delivery itself cannot be confirmed.
+    await this.logWhatsappMessage({
+      member_id: memberRes.insertedId,
+      member_code: memberCode,
+      member_name: data.full_name,
+      phone_digits: waDigits,
+      type: 'registration',
+      message: whatsappMessage,
+      whatsapp_url: whatsappUrl,
+      invoice_id: invoiceRes.insertedId,
+      invoice_number: invoiceNumber,
+      created_by: data.created_by || null
+    });
+
     return {
       member_id: memberRes.insertedId,
       membership_id: membershipRes.insertedId,
@@ -1522,7 +1636,7 @@ async createMemberWithMembership(data) {
       start_date: now,
       expiry_date: expiryDate,
       whatsapp: {
-        url: 'https://wa.me/' + waDigits + '?text=' + encodeURIComponent(whatsappMessage),
+        url: whatsappUrl,
         message: whatsappMessage
       }
     };
@@ -1628,8 +1742,9 @@ async createMemberWithMembership(data) {
     const tax = +(subtotal * 0.18).toFixed(2);
     const total = +(subtotal + tax).toFixed(2);
 
-    await db.collection('invoices').insertOne({
-      invoice_number: 'INV-' + Date.now(),
+    const renewalInvoiceNumber = 'INV-' + Date.now();
+    const renewalInvoiceRes = await db.collection('invoices').insertOne({
+      invoice_number: renewalInvoiceNumber,
       member_id: memberId,
       membership_id: membershipRes.insertedId,
       issued_at: now,
@@ -1650,10 +1765,57 @@ async createMemberWithMembership(data) {
       ]
     });
 
+    // Renewal confirmation on WhatsApp. Same pattern as registration, but no
+    // login credentials: the member already has them. The phone is stored
+    // encrypted, so decrypt it here; the plaintext phone is never stored or
+    // logged, only used to build the wa.me link for this message.
+    const branch = await db.collection('gym_branches').findOne({ _id: branchId });
+    const fmtDate = (d) => new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+    let renewalWhatsapp = null;
+    try {
+      const phoneDigits = String(this.crypto.decrypt(member.phone_encrypted) || '').replace(/\D/g, '');
+      if (phoneDigits) {
+        const waDigits = phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits;
+        const publicBaseUrl = (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, '');
+        const invoiceUrl = publicBaseUrl + '/api/invoices/' + renewalInvoiceRes.insertedId + '/view';
+        const renewalMessage = [
+          `Your PulseFit membership has been renewed, ${member.full_name}!`,
+          '',
+          `Member code: ${member.member_code}`,
+          `Plan: ${plan.name} (${fmtDate(baseStartDate)} to ${fmtDate(newExpiryDate)})`,
+          `Fee paid: \u20B9${total.toFixed(2)} (${data.payment_mode || 'UPI'}) - Invoice ${renewalInvoiceNumber}`,
+          `Branch: ${branch ? branch.name : ''}`,
+          '',
+          `Your invoice: ${invoiceUrl}`
+        ].join('\n');
+        const renewalUrl = 'https://wa.me/' + waDigits + '?text=' + encodeURIComponent(renewalMessage);
+        renewalWhatsapp = { url: renewalUrl, message: renewalMessage };
+        await this.logWhatsappMessage({
+          member_id: memberId,
+          member_code: member.member_code,
+          member_name: member.full_name,
+          phone_digits: waDigits,
+          type: 'renewal',
+          message: renewalMessage,
+          whatsapp_url: renewalUrl,
+          invoice_id: renewalInvoiceRes.insertedId,
+          invoice_number: renewalInvoiceNumber,
+          created_by: data.created_by || null
+        });
+      }
+    } catch (_) {
+      // If the stored phone cannot be decrypted, the renewal still stands;
+      // there is simply no WhatsApp confirmation to send.
+      renewalWhatsapp = null;
+    }
+
     return {
       member_id: memberId,
       membership_id: membershipRes.insertedId,
-      new_expiry_date: newExpiryDate
+      new_expiry_date: newExpiryDate,
+      invoice_id: renewalInvoiceRes.insertedId,
+      invoice_number: renewalInvoiceNumber,
+      whatsapp: renewalWhatsapp
     };
   }
   async kioskFastCheckIn({ member_id_input, branch_id, activity_type, providerId = null }) {
@@ -2798,7 +2960,7 @@ class GymPlatformServer {
 
     this.app.post('/api/members', auth, perm('can_manage_billing'), async (req, res) => {
       try {
-        const result = await this.gymService.createMemberWithMembership(req.body);
+        const result = await this.gymService.createMemberWithMembership({ ...req.body, created_by: req.user && req.user.id });
         res.status(201).json({ message: 'Member registered successfully', ...result });
       } catch (err) {
         res.status(400).json({ error: err.message });
@@ -2888,6 +3050,29 @@ class GymPlatformServer {
 <body><h1>PulseFit - Invoice ${esc(data.invoice_number)}</h1><p><strong>${esc(data.member_name)}</strong>${data.member_code ? ' (' + esc(data.member_code) + ')' : ''}<br>${esc(data.branch_name)}<br>${esc(data.plan_name)}</p><p>Issued: ${fmtDate(data.issued_at)}<br>Paid: ${fmtDate(data.paid_at)} (${esc(data.payment_mode)})<br>Status: ${esc(data.status)}</p><table><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr>${rows}</table><p class="totals">Subtotal: \u20B9${data.subtotal.toFixed(2)}<br>GST (18%): \u20B9${data.tax_amount.toFixed(2)}<br><strong>Total: \u20B9${data.total_amount.toFixed(2)}</strong></p><button onclick="window.print()">Print / Save as PDF</button></body></html>`);
       } catch (err) {
         res.status(404).send('Invoice not found.');
+      }
+    });
+
+    // WhatsApp message history. Records only hold texts the app generated;
+    // delivery cannot be confirmed, so no record ever claims 'delivered'.
+    this.app.get('/api/messages/recent', auth, perm('can_view_demographics'), async (req, res) => {
+      try {
+        const limit = Math.min(Math.max(parseInt(req.query.limit || 20, 10) || 20, 1), 50);
+        res.json(await this.gymService.getRecentWhatsappMessages({
+          limit,
+          type: req.query.type,
+          member_id: req.query.member_id
+        }));
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    this.app.post('/api/messages/:id/resend', auth, perm('can_manage_billing'), async (req, res) => {
+      try {
+        res.json(await this.gymService.resendWhatsappMessage(req.params.id));
+      } catch (err) {
+        res.status(err.statusCode || 400).json({ error: err.message });
       }
     });
 
