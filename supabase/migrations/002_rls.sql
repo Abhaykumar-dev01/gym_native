@@ -3,8 +3,11 @@
 -- use IF NOT EXISTS / DROP POLICY IF EXISTS guards throughout.
 --
 -- SECURITY MODEL (default-deny, then grant narrowly)
---   * RLS is enabled on ALL 19 tables (the 18 from 001 + profiles).
---     NO table is left without RLS. There is no exception to document.
+--   * RLS is enabled on ALL 19 tables (the 18 from 001 + profiles),
+--     plus login_attempts (the 20th table, enabled in 005 with NO
+--     policies — deny-all for PostgREST; service_role Edge Functions
+--     bypass RLS). NO table is left without RLS. There is no exception
+--     to document.
 --   * service_role bypasses RLS (Supabase default). The Edge Functions
 --     (seed, qr-checkin, register-member, renew-member, messages,
 --     invoice-view, nightly-job, command) run as service_role and are the
@@ -26,10 +29,15 @@
 --     Edge Function in practice, which runs as service_role.
 --   * Owner (role = 'owner') has full read + write on every table. The
 --     owner is a staff-type profile with all four permission flags true.
---   * Kiosk (role = 'kiosk') gets NO direct table access except SELECT on
---     gym_branches (branch name/code for the QR display). Check-in goes
---     through the qr-checkin Edge Function / q_kiosk_live RPC only; a
---     kiosk login cannot SELECT members, memberships, invoices, or logs.
+--   * Kiosk (role = 'kiosk') can read branch/plan/club-content
+--     tables, nothing member-specific: SELECT on gym_branches (branch
+--     name/code for the QR display), membership_plans,
+--     offers_promotions, events and maintenance_notices (all public
+--     club content, USING (true)). Check-in goes through the
+--     qr-checkin Edge Function / q_kiosk_live RPC only; a kiosk login
+--     cannot SELECT members, memberships, invoices, or logs — the five
+--     log/membership SELECT policies additionally require
+--     can_view_demographics, which no kiosk profile has.
 --
 -- TABLES THAT ARE service_role-ONLY FOR WRITES (by design, still
 -- RLS-enabled with read policies where noted):
@@ -82,6 +90,9 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   member_id uuid REFERENCES public.members (_id) ON DELETE SET NULL,
   provider_id uuid REFERENCES public.service_providers (_id) ON DELETE SET NULL,
   branch_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  -- H7 (audit fix): forced password rotation. Set true at seed/register
+  -- for temporary passwords; cleared when the member changes it.
+  must_change_password boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -92,6 +103,26 @@ CREATE INDEX IF NOT EXISTS idx_profiles_role ON public.profiles (role);
 -- Authenticated users need table privileges for RLS policies to matter;
 -- RLS itself does the restricting.
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.profiles TO authenticated;
+
+-- M8 (audit fix): explicit least-privilege table grants. PostgREST access
+-- depends on these, NOT on Supabase platform defaults (Supabase has been
+-- removing auto-grants on new public tables). The frontend uses RPC +
+-- Edge Functions + Auth only — no direct .from() table calls — so the
+-- only direct table reads it needs are the five public club-content
+-- tables below (SELECT, authenticated only). No other table gets a
+-- grant here: direct PostgREST reads of member data fail closed with
+-- 42501, and all member/staff reads go through the SECURITY DEFINER
+-- RPCs in 003 (which run as the table owner) or service_role Edge
+-- Functions. EXECUTE on the 14 q_* RPCs is already granted in
+-- 003_rpc.sql — it is NOT duplicated here. Never grant TO anon, never
+-- grant ALL. Verify live with:
+--   SELECT grantee, privilege_type FROM information_schema.role_table_grants
+--   WHERE table_schema = 'public' ORDER BY table_name, grantee;
+GRANT SELECT ON public.gym_branches TO authenticated;
+GRANT SELECT ON public.membership_plans TO authenticated;
+GRANT SELECT ON public.offers_promotions TO authenticated;
+GRANT SELECT ON public.events TO authenticated;
+GRANT SELECT ON public.maintenance_notices TO authenticated;
 
 -- ---------------------------------------------------------------------------
 -- 2. RLS helper functions (SECURITY DEFINER, STABLE)
@@ -214,7 +245,10 @@ ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 -- 4. Policies
 -- Conventions: one owner policy (FOR ALL) per table, then narrow
 -- role policies. No policy mentions anon: anon gets nothing anywhere.
--- Kiosk is deliberately absent from every table except gym_branches.
+-- Kiosk has SELECT only on the branch/plan/club-content tables
+-- (gym_branches, membership_plans, offers_promotions, events,
+-- maintenance_notices) via USING (true); it has no policy at all on
+-- any member-specific table.
 -- ---------------------------------------------------------------------------
 
 -- ---- profiles ------------------------------------------------------------
@@ -304,11 +338,14 @@ CREATE POLICY members_staff_update ON public.members
   FOR UPDATE TO authenticated
   USING (public._caller_has_perm('can_manage_billing')
          AND public._member_branch_in_scope(_id))
-  WITH CHECK (public._caller_has_perm('can_manage_billing'));
+  WITH CHECK (public._caller_has_perm('can_manage_billing')
+              AND public._member_branch_in_scope(_id));
 
 -- ---- memberships ---------------------------------------------------------
--- Member: own rows only. Staff: branch-scoped on home_branch_id (any
--- staff read; write needs can_manage_billing + branch in scope).
+-- Member: own rows only. Staff: can_view_demographics AND
+-- branch-scoped on home_branch_id (H3 fix — a plain branch check let
+-- any member/kiosk with a branch_id read every row). Write needs
+-- can_manage_billing + branch in scope.
 DROP POLICY IF EXISTS memberships_owner_all ON public.memberships;
 CREATE POLICY memberships_owner_all ON public.memberships
   FOR ALL TO authenticated
@@ -321,7 +358,8 @@ CREATE POLICY memberships_select_own ON public.memberships
 DROP POLICY IF EXISTS memberships_select_staff_branch ON public.memberships;
 CREATE POLICY memberships_select_staff_branch ON public.memberships
   FOR SELECT TO authenticated
-  USING (public._branch_in_scope(home_branch_id));
+  USING (public._caller_has_perm('can_view_demographics')
+         AND public._branch_in_scope(home_branch_id));
 DROP POLICY IF EXISTS memberships_staff_insert ON public.memberships;
 CREATE POLICY memberships_staff_insert ON public.memberships
   FOR INSERT TO authenticated
@@ -336,7 +374,8 @@ CREATE POLICY memberships_staff_update ON public.memberships
               AND public._branch_in_scope(home_branch_id));
 
 -- ---- gym_usage_logs ------------------------------------------------------
--- Member: own rows. Staff: branch-scoped. No authenticated writes
+-- Member: own rows. Staff: can_view_demographics AND branch-scoped.
+-- No authenticated writes
 -- (qr-checkin Edge Function, service_role).
 DROP POLICY IF EXISTS gym_usage_logs_owner_all ON public.gym_usage_logs;
 CREATE POLICY gym_usage_logs_owner_all ON public.gym_usage_logs
@@ -350,10 +389,12 @@ CREATE POLICY gym_usage_logs_select_own ON public.gym_usage_logs
 DROP POLICY IF EXISTS gym_usage_logs_select_staff_branch ON public.gym_usage_logs;
 CREATE POLICY gym_usage_logs_select_staff_branch ON public.gym_usage_logs
   FOR SELECT TO authenticated
-  USING (public._branch_in_scope(branch_id));
+  USING (public._caller_has_perm('can_view_demographics')
+         AND public._branch_in_scope(branch_id));
 
 -- ---- member_activity_logs -----------------------------------------------
--- Member: own rows. Staff: branch-scoped via the member's memberships.
+-- Member: own rows. Staff: can_view_demographics AND branch-scoped
+-- via the member's memberships.
 -- No authenticated writes (written by recordAttendance in Edge Funcs).
 DROP POLICY IF EXISTS member_activity_logs_owner_all ON public.member_activity_logs;
 CREATE POLICY member_activity_logs_owner_all ON public.member_activity_logs
@@ -367,10 +408,12 @@ CREATE POLICY member_activity_logs_select_own ON public.member_activity_logs
 DROP POLICY IF EXISTS member_activity_logs_select_staff_branch ON public.member_activity_logs;
 CREATE POLICY member_activity_logs_select_staff_branch ON public.member_activity_logs
   FOR SELECT TO authenticated
-  USING (public._member_branch_in_scope(member_id));
+  USING (public._caller_has_perm('can_view_demographics')
+         AND public._member_branch_in_scope(member_id));
 
 -- ---- member_attendance_calendars ----------------------------------------
--- Member: own rows. Staff: branch-scoped via the calendar's membership.
+-- Member: own rows. Staff: can_view_demographics AND branch-scoped
+-- via the calendar's membership.
 -- No authenticated writes (qr-checkin Edge Function, service_role).
 DROP POLICY IF EXISTS member_attendance_calendars_owner_all ON public.member_attendance_calendars;
 CREATE POLICY member_attendance_calendars_owner_all ON public.member_attendance_calendars
@@ -384,7 +427,8 @@ CREATE POLICY member_attendance_calendars_select_own ON public.member_attendance
 DROP POLICY IF EXISTS member_attendance_calendars_select_staff_branch ON public.member_attendance_calendars;
 CREATE POLICY member_attendance_calendars_select_staff_branch ON public.member_attendance_calendars
   FOR SELECT TO authenticated
-  USING (EXISTS (
+  USING (public._caller_has_perm('can_view_demographics')
+         AND EXISTS (
     SELECT 1 FROM public.memberships m
     WHERE m._id = member_attendance_calendars.membership_id
       AND public._branch_in_scope(m.home_branch_id)
@@ -414,10 +458,17 @@ CREATE POLICY invoices_select_staff_branch ON public.invoices
          ));
 
 -- ---- guest_visits --------------------------------------------------------
--- Member: rows they host; may INSERT their own guest passes (host =
--- self). Staff: branch-scoped. Redeem/update: owner only for direct
--- access (the kiosk redeem goes through its Edge Function as
--- service_role, so kiosk needs no policy here at all).
+-- Member: rows they host. Staff: branch-scoped, can_view_demographics.
+-- Guest passes are minted server-side only via the command Edge
+-- Function — there is deliberately NO direct INSERT policy here
+-- (L7: the old guest_visits_member_insert let any member mint passes
+-- with an arbitrary branch_id / pass_code). The DROP below is kept
+-- (with no CREATE) so re-running this migration removes the policy
+-- on databases where the old version created it. Redeem/update:
+-- owner only for direct access (the kiosk redeem goes through its
+-- Edge Function as service_role, so kiosk needs no policy here at
+-- all).
+DROP POLICY IF EXISTS guest_visits_member_insert ON public.guest_visits;
 DROP POLICY IF EXISTS guest_visits_owner_all ON public.guest_visits;
 CREATE POLICY guest_visits_owner_all ON public.guest_visits
   FOR ALL TO authenticated
@@ -430,11 +481,8 @@ CREATE POLICY guest_visits_select_own ON public.guest_visits
 DROP POLICY IF EXISTS guest_visits_select_staff_branch ON public.guest_visits;
 CREATE POLICY guest_visits_select_staff_branch ON public.guest_visits
   FOR SELECT TO authenticated
-  USING (public._branch_in_scope(branch_id));
-DROP POLICY IF EXISTS guest_visits_member_insert ON public.guest_visits;
-CREATE POLICY guest_visits_member_insert ON public.guest_visits
-  FOR INSERT TO authenticated
-  WITH CHECK (host_member_id = public._caller_member_id());
+  USING (public._caller_has_perm('can_view_demographics')
+         AND public._branch_in_scope(branch_id));
 
 -- ---- offers_promotions / events / maintenance_notices --------------------
 -- Public club content, no PII: any authenticated role may SELECT.

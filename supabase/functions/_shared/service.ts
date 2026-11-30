@@ -30,12 +30,31 @@
 import bcrypt from "bcryptjs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError, isValidUuid } from "./http.ts";
-import { decryptText, encryptText, sha256Hex, signQrPayload, verifyQrPayload } from "./crypto.ts";
-import { getServiceClient, requireEnv } from "./supabase.ts";
+import {
+  decryptText,
+  encryptText,
+  generateGuestPassCode,
+  generateTemporaryPassword,
+  hashGuestPassCode,
+  sha256Hex,
+  signInvoiceLink,
+  signQrPayload,
+  verifyQrPayload,
+} from "./crypto.ts";
+import { setMustChangePassword } from "./auth.ts";
+import { getServiceClient } from "./supabase.ts";
 
 type Db = SupabaseClient;
 
 const nowIso = (): string => new Date().toISOString();
+
+/** True when a PostgREST error is a unique-violation (code 23505). */
+export function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { code?: unknown; message?: unknown };
+  if (e.code === "23505") return true;
+  return typeof e.message === "string" && /duplicate key|unique constraint/i.test(e.message);
+}
 
 export function toUuid(value: unknown): string {
   if (!isValidUuid(value)) throw new Error("Invalid id format.");
@@ -49,15 +68,20 @@ export function waDigits(phoneDigits: string): string {
 }
 
 /**
- * Public invoice-view link. PUBLIC_URL keeps the exact Express link shape
- * (`<PUBLIC_URL>/api/invoices/:id/view`); without it the link points at the
- * invoice-view Edge Function
- * (`<SUPABASE_URL>/functions/v1/invoice-view?invoice_id=:id`).
+ * Signed, expiring invoice-view link (M6). The raw invoice UUID is never
+ * exposed as a bearer link any more: the URL carries `exp` (now + 7 days,
+ * unix seconds) and `sig` = HMAC-SHA-256(key, invoice_id + '.' + exp),
+ * where key = INVOICE_LINK_SECRET when set, else ENCRYPTION_KEY (see
+ * crypto.ts getInvoiceSigningKey — the fallback exists so deployments
+ * without the new variable keep working). invoice-view verifies the
+ * signature with a constant-time compare and the expiry before rendering.
  */
-export function invoiceViewUrl(invoiceId: string): string {
-  const publicBase = (Deno.env.get("PUBLIC_URL") || "").replace(/\/$/, "");
-  if (publicBase) return `${publicBase}/api/invoices/${invoiceId}/view`;
-  return `${requireEnv("SUPABASE_URL")}/functions/v1/invoice-view?invoice_id=${invoiceId}`;
+export async function invoiceViewUrl(invoiceId: string): Promise<string> {
+  const publicBase = (Deno.env.get("PUBLIC_URL") || Deno.env.get("SUPABASE_URL") || "").replace(/\/$/, "");
+  if (!publicBase) throw new Error("PUBLIC_URL or SUPABASE_URL must be set to build an invoice link.");
+  const exp = Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
+  const sig = await signInvoiceLink(invoiceId, exp);
+  return `${publicBase}/functions/v1/invoice-view?invoice_id=${encodeURIComponent(invoiceId)}&exp=${exp}&sig=${sig}`;
 }
 
 const fmtDate = (d: Date | string): string =>
@@ -77,13 +101,29 @@ export interface WhatsappLogInput {
   member_id?: string | null;
   member_code?: string;
   member_name?: string;
-  phone_digits?: string;
   type: string;
   message?: string;
   whatsapp_url?: string;
   invoice_id?: string | null;
   invoice_number?: string;
   created_by?: string | null;
+}
+
+/**
+ * Redact a credential line from a WhatsApp message at READ time (H7
+ * defence-in-depth). New rows are already stored redacted (see the
+ * registration section), but rows written before the fix still contain
+ * `Password: <secret>`; those must never be returned. Any line starting
+ * with `Password:` is replaced with the same notice the stored redacted
+ * message carries. Pure function — unit-tested.
+ */
+export function redactWhatsappPassword(message: string): string {
+  return message
+    .split("\n")
+    .map((line) =>
+      /^Password:\s*\S/.test(line) ? "Password: (sent in WhatsApp — change it on first login)" : line
+    )
+    .join("\n");
 }
 
 /** Insert into whatsapp_messages. Status is always 'generated' (delivery can never be confirmed). */
@@ -94,7 +134,6 @@ export async function logWhatsappMessage(db: Db, input: WhatsappLogInput): Promi
       member_id: input.member_id && isValidUuid(input.member_id) ? input.member_id : null,
       member_code: input.member_code || "",
       member_name: input.member_name || "",
-      phone_digits: input.phone_digits || "",
       type: input.type,
       message: input.message ?? "",
       whatsapp_url: input.whatsapp_url || "",
@@ -121,41 +160,81 @@ export async function getRecentWhatsappMessages(
   if (member_id && isValidUuid(member_id)) q = q.eq("member_id", member_id);
   const { data, error } = await q;
   if (error) throw new ApiError(error.message, 500);
-  return (data ?? []).map((r: Record<string, unknown>) => ({
-    id: String(r._id),
-    member_id: r.member_id ? String(r.member_id) : null,
-    member_code: (r.member_code as string) || "",
-    member_name: (r.member_name as string) || "",
-    type: r.type,
-    message: (r.message as string) || "",
-    whatsapp_url: (r.whatsapp_url as string) || "",
-    invoice_id: r.invoice_id ? String(r.invoice_id) : null,
-    invoice_number: (r.invoice_number as string) || "",
-    status: (r.status as string) || "generated",
-    created_at: r.created_at,
-    resent_count: (r.resent_count as number) || 0,
-    last_resent_at: r.last_resent_at || null,
-  }));
+  return (data ?? []).map((r: Record<string, unknown>) => {
+    // H7: only the STORED (redacted) message is ever returned, and any
+    // pre-fix row is redacted again here. A stored wa.me URL embeds the
+    // same text, so when redaction changed the message the stored URL is
+    // dropped too — it would leak the password URL-encoded.
+    const storedMessage = (r.message as string) || "";
+    const message = redactWhatsappPassword(storedMessage);
+    const urlWasTainted = message !== storedMessage;
+    return {
+      id: String(r._id),
+      member_id: r.member_id ? String(r.member_id) : null,
+      member_code: (r.member_code as string) || "",
+      member_name: (r.member_name as string) || "",
+      type: r.type,
+      message,
+      whatsapp_url: urlWasTainted ? "" : ((r.whatsapp_url as string) || ""),
+      invoice_id: r.invoice_id ? String(r.invoice_id) : null,
+      invoice_number: (r.invoice_number as string) || "",
+      status: (r.status as string) || "generated",
+      created_at: r.created_at,
+      resent_count: (r.resent_count as number) || 0,
+      last_resent_at: r.last_resent_at || null,
+    };
+  });
 }
 
-export async function resendWhatsappMessage(db: Db, messageIdStr: string) {
+/**
+ * Rebuild the wa.me link for a stored message and bump its resend counters.
+ * M4: the caller must be branch-scoped — a non-owner caller may only
+ * resend messages for members holding a membership at one of the caller's
+ * branch_ids (owners bypass). H8: the phone is decrypted from
+ * members.phone_encrypted; there is no stored-plaintext fallback any
+ * more, and an undecryptable phone fails cleanly. Returns ONLY
+ * { ok: true, url } — never the message text (H7: the stored text is
+ * redacted, and the transient full text must never come back here).
+ */
+export async function resendWhatsappMessage(
+  db: Db,
+  messageIdStr: string,
+  caller?: { role: string; branch_ids: string[] } | null,
+) {
   if (!isValidUuid(messageIdStr)) {
     throw new ApiError("Message not found.", 404);
   }
   const record = await rowOrNull(db, "whatsapp_messages", messageIdStr);
   if (!record) throw new ApiError("Message not found.", 404);
 
-  // Rebuild the wa.me link from the stored text and the member's CURRENT
-  // phone. Fall back to the digits stored with the message if the member
-  // is gone or the stored phone cannot be decrypted.
-  let phoneDigits = (record.phone_digits as string) || "";
+  // M4 branch scoping (owner bypasses; everyone else must share a branch
+  // with the message's member via that member's memberships).
+  if (caller && caller.role !== "owner") {
+    const memberId = record.member_id ? String(record.member_id) : null;
+    if (!memberId) throw new ApiError("Message not found.", 404);
+    const { data: memberships, error: memErr } = await db
+      .from("memberships")
+      .select("home_branch_id")
+      .eq("member_id", memberId);
+    if (memErr) throw new ApiError(memErr.message, 500);
+    const inScope = (memberships ?? []).some((m: Record<string, unknown>) =>
+      caller.branch_ids.includes(String(m.home_branch_id))
+    );
+    if (!inScope) throw new ApiError("Message not found.", 404);
+  }
+
+  // Rebuild the wa.me link from the member's CURRENT phone, decrypted
+  // from members.phone_encrypted. No plaintext fallback: if the member
+  // is gone or the stored phone cannot be decrypted, fail cleanly.
+  let phoneDigits = "";
   if (record.member_id) {
     const member = await rowOrNull(db, "members", String(record.member_id));
     if (member && member.phone_encrypted) {
       try {
-        const currentPhone = String(await decryptText(String(member.phone_encrypted)) || "").replace(/\D/g, "");
-        if (currentPhone) phoneDigits = currentPhone;
-      } catch (_e) { /* keep the stored digits */ }
+        phoneDigits = String(await decryptText(String(member.phone_encrypted)) || "").replace(/\D/g, "");
+      } catch (_e) {
+        phoneDigits = "";
+      }
     }
   }
   if (!phoneDigits) throw new Error("No phone number available for this member.");
@@ -167,27 +246,41 @@ export async function resendWhatsappMessage(db: Db, messageIdStr: string) {
     .update({ resent_count: ((record.resent_count as number) || 0) + 1, last_resent_at: now, whatsapp_url: url })
     .eq("_id", record._id);
   if (error) throw new ApiError(error.message, 500);
-  return {
-    id: String(record._id),
-    url,
-    message: (record.message as string) || "",
-    invoice_number: (record.invoice_number as string) || "",
-    member_name: (record.member_name as string) || "",
-    member_code: (record.member_code as string) || "",
-    type: record.type,
-    resent_count: ((record.resent_count as number) || 0) + 1,
-  };
+  return { ok: true, url };
 }
 
 // ---------------------------------------------------------------------------
 // Registration + renewal (with WhatsApp confirmations)
+//
+// H7 — password handling (audit fix). The member's password is NEVER
+// persisted in whatsapp_messages and NEVER returned by the messages API:
+//   * Registration builds TWO messages from the same body. The FULL
+//     message (with the temporary password) is transient: it is used only
+//     for the wa.me prefill URL and returned once in the API response.
+//   * The REDACTED message replaces the password line with
+//     "Password: (sent in WhatsApp — change it on first login)" and is
+//     what logWhatsappMessage stores — together with a wa.me URL built
+//     from the REDACTED text, so no stored field embeds the password
+//     (a wa.me URL is just the message text, URL-encoded).
+//   * The member's profile gets must_change_password=true (cleared by the
+//     login function when they change it), so the temporary password
+//     cannot live on indefinitely.
+//   * Renewal messages contain no password at all (verified — see below).
+//   * As defence-in-depth, getRecentWhatsappMessages re-redacts any
+//     pre-fix stored row at read time (see redactWhatsappPassword).
+// H2 — the temporary password is generated server-side here when the
+// caller supplies none (12 chars, crypto.getRandomValues); a supplied
+// password is used as-is.
+// H8 — no plaintext phone is stored with the message any more: the
+// phone_digits column is gone from the insert (and from the schema).
 // ---------------------------------------------------------------------------
 
 export interface CreateMemberInput {
   full_name: string;
   email: string;
   phone: string;
-  password: string;
+  /** Optional: when omitted a random temporary password is generated server-side (H2). */
+  password?: string;
   plan_id: string;
   home_branch_id: string;
   payment_mode?: string;
@@ -198,6 +291,13 @@ export interface CreateMemberInput {
 export async function createMemberWithMembership(db: Db, data: CreateMemberInput) {
   const now = new Date();
   const nowStr = now.toISOString();
+
+  // H2: no password supplied (the frontend no longer prefills one) ->
+  // generate a random temporary password server-side. It is used for the
+  // bcrypt hash, the Auth user, and the transient WhatsApp message only.
+  const tempPassword = data.password && data.password.trim()
+    ? data.password
+    : generateTemporaryPassword(12);
 
   const emailHash = await sha256Hex(data.email);
   const phoneHash = await sha256Hex(data.phone);
@@ -217,7 +317,7 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
   const branch = await rowOrNull(db, "gym_branches", toUuid(data.home_branch_id));
   if (!branch) throw new Error("Home branch not found.");
 
-  const password_hash = await bcrypt.hash(data.password, 10);
+  const password_hash = await bcrypt.hash(tempPassword, 10);
   const profile = data.fitness_profile || {};
 
   const memberCode = "MEM-" + Date.now().toString().slice(-6);
@@ -246,8 +346,8 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
   if (memberErr) throw new ApiError(memberErr.message, 500);
 
   // Supabase Auth user + profile, so the member can sign in with the
-  // password staff just set (see the header note for the failure policy).
-  await createMemberAuthUser(db, member._id as string, data, String(branch._id));
+  // temporary password (see the header note for the failure policy).
+  await createMemberAuthUser(db, member._id as string, { ...data, password: tempPassword }, String(branch._id));
 
   const expiryDate = new Date(now);
   expiryDate.setMonth(expiryDate.getMonth() + (plan.duration_type === "annual" ? 12 : 1));
@@ -303,11 +403,14 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
 
   // Registration confirmation on WhatsApp. A wa.me link can only prefill
   // text, never attach a file, so the invoice is delivered as a link.
-  // The password below is the one staff just set: a temporary password
-  // the member should change on first login.
+  // H7: TWO messages are built. `whatsappMessage` (WITH the temporary
+  // password) is transient — it feeds the wa.me URL returned in the API
+  // response and is never stored. `redactedMessage` replaces the
+  // password line and is what gets stored (with a wa.me URL built from
+  // the redacted text, so the stored URL cannot leak the password either).
   const phoneDigits = String(data.phone || "").replace(/\D/g, "");
   const digits = waDigits(phoneDigits);
-  const invoiceUrl = invoiceViewUrl(String(invoice._id));
+  const invoiceUrl = await invoiceViewUrl(String(invoice._id));
   const whatsappMessage = [
     `Welcome to PulseFit, ${data.full_name}! Your membership is active.`,
     "",
@@ -318,21 +421,22 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
     "",
     "Your login:",
     `Email: ${data.email}`,
-    `Password: ${data.password}`,
+    `Password: ${tempPassword}`,
     "Please change this temporary password after your first login.",
     "",
     `Your invoice: ${invoiceUrl}`,
   ].join("\n");
+  const redactedMessage = redactWhatsappPassword(whatsappMessage);
   const whatsappUrl = "https://wa.me/" + digits + "?text=" + encodeURIComponent(whatsappMessage);
+  const redactedUrl = "https://wa.me/" + digits + "?text=" + encodeURIComponent(redactedMessage);
 
   await logWhatsappMessage(db, {
     member_id: String(member._id),
     member_code: memberCode,
     member_name: data.full_name,
-    phone_digits: digits,
     type: "registration",
-    message: whatsappMessage,
-    whatsapp_url: whatsappUrl,
+    message: redactedMessage,
+    whatsapp_url: redactedUrl,
     invoice_id: String(invoice._id),
     invoice_number: invoiceNumber,
     created_by: data.created_by || null,
@@ -403,6 +507,10 @@ export async function createMemberAuthUser(
       { onConflict: "id" },
     );
     if (profileErr) throw profileErr;
+    // H7: a new member always starts on a temporary password (generated
+    // server-side or supplied once by staff) — force a change on first
+    // login. Best-effort (never throws): see setMustChangePassword.
+    await setMustChangePassword(admin, authUserId, true);
   } catch (e) {
     console.error(
       "[AUTH] Could not create Supabase Auth user/profile for member",
@@ -435,7 +543,11 @@ export async function getInvoiceForView(db: Db, invoiceIdStr: string) {
     total_amount: invoice.total_amount ? parseFloat(String(invoice.total_amount)) : 0,
     line_items: ((invoice.line_items as Array<Record<string, unknown>>) || []).map((item) => ({
       description: item.description,
-      quantity: item.quantity,
+      // L13: parse quantity like unit_price/amount (a string quantity must
+      // never reach the invoice page unparsed/unescaped).
+      quantity: item.quantity !== undefined && item.quantity !== null
+        ? parseInt(String(item.quantity), 10)
+        : 0,
       unit_price: item.unit_price ? parseFloat(String(item.unit_price)) : 0,
       amount: item.amount ? parseFloat(String(item.amount)) : 0,
     })),
@@ -572,7 +684,7 @@ export async function renewMemberSubscription(db: Db, data: RenewInput) {
     const phoneDigits = String(await decryptText(String(member.phone_encrypted)) || "").replace(/\D/g, "");
     if (phoneDigits) {
       const digits = waDigits(phoneDigits);
-      const invoiceUrl = invoiceViewUrl(String(renewalInvoice._id));
+      const invoiceUrl = await invoiceViewUrl(String(renewalInvoice._id));
       const renewalMessage = [
         `Your PulseFit membership has been renewed, ${member.full_name}!`,
         "",
@@ -589,7 +701,6 @@ export async function renewMemberSubscription(db: Db, data: RenewInput) {
         member_id: memberId,
         member_code: member.member_code,
         member_name: member.full_name,
-        phone_digits: digits,
         type: "renewal",
         message: renewalMessage,
         whatsapp_url: renewalUrl,
@@ -656,7 +767,7 @@ export async function verifyQrAndCheckIn(
     };
   }
 
-  return await recordAttendance(db, {
+  const attendance = await recordAttendance(db, {
     memberId: mId,
     branchId: String(branch._id),
     activityType: decrypted.activity_type || activity_type || "qr_checkin",
@@ -664,6 +775,19 @@ export async function verifyQrAndCheckIn(
     providerId: null,
     source: "qr_scanner",
   });
+  // M5: a concurrent double-submit can pass the fast-path guard above
+  // and hit the unique (member_id, day) index instead — recordAttendance
+  // reports that as already_checked_in; enrich it with the member details
+  // so the response shape matches the fast path exactly.
+  if ((attendance as Record<string, unknown>).already_checked_in) {
+    return {
+      already_checked_in: true,
+      member_name: member.full_name,
+      member_code: member.member_code,
+      checkin_at: (attendance as Record<string, unknown>).checkin_at,
+    };
+  }
+  return attendance;
 }
 
 export interface RecordAttendanceInput {
@@ -676,10 +800,15 @@ export interface RecordAttendanceInput {
 }
 
 /**
- * The 4 writes of Express recordAttendance, run in parallel (no
- * transaction, exactly as the original): usage log, activity log,
+ * The 4 writes of Express recordAttendance: usage log, activity log,
  * members.last_checkin_at, attendance-calendar upsert (jsonb_set in
- * Express; read-then-write here — same resulting values).
+ * Express; read-then-write here — same resulting values). No transaction,
+ * exactly as the original — EXCEPT the usage-log insert (M5): it runs
+ * first, and a unique-violation (PostgREST code 23505) on the
+ * (member_id, day) index is caught and reported as already_checked_in
+ * instead of erroring, so concurrent double-submits cannot create a
+ * duplicate check-in. Returns { already_checked_in: true, checkin_at,
+ * membership_id } in that case.
  */
 export async function recordAttendance(db: Db, input: RecordAttendanceInput) {
   const now = new Date();
@@ -699,6 +828,36 @@ export async function recordAttendance(db: Db, input: RecordAttendanceInput) {
   if (!membership) throw new Error("No active, non-expired membership found.");
 
   const expiresAt = new Date(now.getFullYear(), now.getMonth() + 13, 1);
+
+  // M5: usage-log insert first — the atomic duplicate guard. A 23505
+  // means another request already checked this member in today.
+  const usageInsert = await db.from("gym_usage_logs").insert({
+    member_id: input.memberId,
+    membership_id: membership._id,
+    branch_id: input.branchId,
+    activity_type: input.activityType || "General Workout",
+    checkin_at: nowStr,
+    duration_mins: parseInt(String(input.durationMins || 60), 10),
+    logged_by_provider_id: input.providerId ?? null,
+  });
+  if (usageInsert.error) {
+    if (isUniqueViolation(usageInsert.error)) {
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const { data: existing } = await db
+        .from("gym_usage_logs")
+        .select("checkin_at")
+        .eq("member_id", input.memberId)
+        .gte("checkin_at", startOfToday.toISOString())
+        .limit(1)
+        .maybeSingle();
+      return {
+        already_checked_in: true,
+        checkin_at: (existing as { checkin_at?: string } | null)?.checkin_at ?? nowStr,
+        membership_id: membership._id,
+      };
+    }
+    throw new ApiError(usageInsert.error.message, 500);
+  }
 
   const calendarUpsert = (async () => {
     const { data: existing, error } = await db
@@ -736,15 +895,6 @@ export async function recordAttendance(db: Db, input: RecordAttendanceInput) {
   })();
 
   const results = await Promise.allSettled([
-    db.from("gym_usage_logs").insert({
-      member_id: input.memberId,
-      membership_id: membership._id,
-      branch_id: input.branchId,
-      activity_type: input.activityType || "General Workout",
-      checkin_at: nowStr,
-      duration_mins: parseInt(String(input.durationMins || 60), 10),
-      logged_by_provider_id: input.providerId ?? null,
-    }),
     db.from("member_activity_logs").insert({
       member_id: input.memberId,
       activity_date: nowStr,
@@ -852,32 +1002,59 @@ export async function updateMembershipPlan(db: Db, planIdStr: string, data: Reco
  * The pass code IS the credential: this is called anonymously via the
  * command function as CMD_GUEST_CHECKIN. Returns the same shape as the
  * old route: { pass_code, guest_name, checked_in_at }.
+ *
+ * H9: the stored pass_code is ONLY the SHA-256 hash of the plaintext code
+ * (see claimMemberGuestPass), so the presented code is hashed first and
+ * looked up by hash. The redeem is ATOMIC: the UPDATE is conditional on
+ * status='issued' AND the scheduled_date being today — it affects 0 rows
+ * when the pass was already redeemed (or is for another day), and that
+ * fails the redeem, so two concurrent redeems cannot both succeed.
+ * A pass is redeemable only on its scheduled date (scheduled_date is
+ * stored as the visit date at 00:00 UTC; "today" is the UTC calendar day).
  */
 export async function redeemGuestPass(db: Db, passCodeInput: unknown) {
   const code = String(passCodeInput || "").trim().toUpperCase();
   if (!code) throw new Error("Please enter a guest pass code.");
+  const codeHash = await hashGuestPassCode(code);
 
   const { data: pass, error } = await db
     .from("guest_visits")
     .select("*")
-    .eq("pass_code", code)
+    .eq("pass_code", codeHash)
     .maybeSingle();
   if (error) throw new ApiError(error.message, 500);
   if (!pass) throw new Error("Guest pass code not found.");
   if (pass.status === "redeemed") throw new Error("This guest pass has already been redeemed.");
   if (pass.status !== "issued") throw new Error(`Guest pass is ${pass.status}.`);
 
-  const now = nowIso();
-  const { error: updErr } = await db
+  // Scheduled-date window: redeemable only on the pass's scheduled day.
+  const scheduled = pass.scheduled_date ? new Date(String(pass.scheduled_date)) : null;
+  const now = new Date();
+  const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
+  if (!scheduled || scheduled < todayStart || scheduled >= tomorrowStart) {
+    throw new Error("This guest pass is not valid today.");
+  }
+
+  // Atomic redeem: conditional update; 0 rows affected means a concurrent
+  // redeem already took it (or the window closed between read and write).
+  const nowIsoStr = nowIso();
+  const { count, error: updErr } = await db
     .from("guest_visits")
-    .update({ status: "redeemed", checked_in_at: now })
-    .eq("_id", String(pass._id));
+    .update({ status: "redeemed", checked_in_at: nowIsoStr }, { count: "exact" })
+    .eq("pass_code", codeHash)
+    .eq("status", "issued")
+    .gte("scheduled_date", todayStart.toISOString())
+    .lt("scheduled_date", tomorrowStart.toISOString());
   if (updErr) throw new ApiError(updErr.message, 500);
+  if ((count ?? 0) === 0) {
+    throw new Error("This guest pass has already been redeemed.");
+  }
 
   return {
-    pass_code: pass.pass_code,
+    pass_code: code,
     guest_name: pass.guest_name,
-    checked_in_at: now,
+    checked_in_at: nowIsoStr,
   };
 }
 
@@ -916,12 +1093,16 @@ export async function claimMemberGuestPass(
   const cleanPhone = String(guest_phone || "").replace(/\D/g, "");
   if (cleanPhone.length < 4) throw new Error("Valid guest phone number is required.");
 
-  const dateStamp = String(visit_date || now.toISOString().slice(0, 10)).replace(/-/g, "");
-  const sig = (await sha256Hex(`${member.member_code}:${dateStamp}:${cleanPhone}`)).slice(0, 4).toUpperCase();
-  const passCode = `GP-${String(member.member_code).replace("MEM-", "")}-${sig}`;
+  // H9: the code is 16 random bytes (>= 128-bit entropy) — no longer
+  // derived from member code / date / phone (the old 4-hex-char suffix
+  // had 65,536 possibilities and was brute-forceable). Only the SHA-256
+  // hash is stored; the plaintext code is returned to the caller ONCE.
+  const passCode = generateGuestPassCode();
+  const passCodeHash = await hashGuestPassCode(passCode);
+  const visitDateStr = String(visit_date || now.toISOString().slice(0, 10));
 
   const { error } = await db.from("guest_visits").insert({
-    pass_code: passCode,
+    pass_code: passCodeHash,
     host_member_id: memberId,
     branch_id: branch._id,
     offer_id: offer_id && isValidUuid(offer_id) ? offer_id : null,
@@ -929,7 +1110,7 @@ export async function claimMemberGuestPass(
     guest_phone_encrypted: await encryptText(cleanPhone),
     guest_phone_hash: await sha256Hex(cleanPhone),
     guest_phone_last4: cleanPhone.slice(-4),
-    scheduled_date: new Date(visit_date ?? now.toISOString().slice(0, 10)).toISOString(),
+    scheduled_date: new Date(visitDateStr).toISOString(),
     checked_in_at: null,
     status: "issued",
     created_at: now.toISOString(),
@@ -950,7 +1131,7 @@ export async function claimMemberGuestPass(
   return {
     pass_code: passCode,
     guest_name: String(guest_name).trim(),
-    visit_date,
+    visit_date: visitDateStr,
     issued_by: member.full_name,
   };
 }
@@ -1144,7 +1325,9 @@ export async function updateMemberProfile(
     patch.email_hash = await sha256Hex(email.trim());
   }
   if (phone && typeof phone === "string" && phone.trim()) {
-    const cleanPhone = phone.replace(/\s+/g, "").trim();
+    // L14: strip ALL non-digits, exactly as registration does — stripping
+    // only whitespace produced a different phone_hash for the same number.
+    const cleanPhone = phone.replace(/\D/g, "").trim();
     patch.phone_encrypted = await encryptText(cleanPhone);
     patch.phone_hash = await sha256Hex(cleanPhone);
     patch.phone_last4 = cleanPhone.slice(-4);

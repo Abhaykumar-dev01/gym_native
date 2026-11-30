@@ -5,7 +5,7 @@
       this.currentUser = null;
     }
 
-    async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = '/index.html' } = {}) {
+    async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = './index.html' } = {}) {
       try {
         const user = await window.PulseFit.currentUser();
         if (!user) {
@@ -41,7 +41,7 @@
       return window.PulseFit.command(commandCode, params);
     }
 
-    async logout(redirectUrl = '/index.html') {
+    async logout(redirectUrl = './index.html') {
       await window.PulseFit.signOut().catch(() => {});
       sessionStorage.removeItem('pulsefit_user');
       window.location.replace(redirectUrl);
@@ -206,6 +206,13 @@
       });
       if (!user) return;
 
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      if (await window.PulseFit.mustChangePassword()) {
+        window.location.replace('./index.html?change_password=1');
+        return;
+      }
+
       await this.loadAllMetrics();
       this.bindActions();
     }
@@ -252,6 +259,10 @@
     // Recent WhatsApp messages: joining + renewal confirmations the app
     // generated. Delivery cannot be confirmed, so each entry carries a
     // Resend button for when the member never received it.
+    // H7: the preview below shows m.message exactly as the API returns
+    // it. The server now stores/returns the REDACTED message (no
+    // password); this code must never rebuild, un-redact, or log the
+    // message text — it only renders the first two lines, escaped.
     async loadRecentMessages() {
       const listEl = document.getElementById('recent-messages-list');
       if (!listEl) return;
@@ -1024,7 +1035,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       const logoutBtn = document.getElementById('logout-btn');
       if (logoutBtn) {
         logoutBtn.addEventListener('click', () => {
-          this.logout('/index.html');
+          this.logout('./index.html');
         });
       }
     }
@@ -1080,7 +1091,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '<label style="font-size:13px;font-weight:600;color:#334155;">Full Name<input name="full_name" type="text" required style="' + fieldStyle + '" placeholder="e.g. Kabir Nair"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
-        '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" required value="Member@123" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" placeholder="Leave blank for a generated password" style="' + fieldStyle + '"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Payment Mode<select name="payment_mode" style="' + fieldStyle + '"><option value="UPI">UPI</option><option value="Card">Card</option><option value="Cash">Cash</option></select></label>' +
@@ -1102,6 +1113,10 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
 
         const fd = new FormData(form);
         const params = Object.fromEntries(fd.entries());
+        // H2: a blank Initial Password sends NO password field — the
+        // server generates a random temporary password (forced change
+        // on first login). Only a typed password is sent.
+        if (!params.password) delete params.password;
 
         try {
           const result = await this.apiCommand('CMD_ADD_MEMBER', params);

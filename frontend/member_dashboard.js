@@ -99,6 +99,12 @@
     async init() {
       const user = await this.enforceMemberAuth();
       if (!user) return;
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      if (await window.PulseFit.mustChangePassword()) {
+        window.location.replace('./index.html?change_password=1');
+        return;
+      }
       await this.loadPortalData();
       this.bindActions();
     }
@@ -107,12 +113,12 @@
       try {
         const { user } = await this.callRest('/auth/me', { method: 'GET' });
         if (!user || user.userType !== 'member') {
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
           return null;
         }
         return user;
       } catch (err) {
-        window.location.replace('/index.html');
+        window.location.replace('./index.html');
         return null;
       }
     }
@@ -833,7 +839,7 @@
         signOutBtn.addEventListener('click', async () => {
           await this.callRest('/auth/logout', { method: 'POST' }).catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
         });
       }
     }
@@ -1503,13 +1509,21 @@
             throw new Error('QR code missing cryptic key (qr_token).');
           }
 
-          await this.callRest('/attendance/member-checkin', {
+          // H12: {qr_token} ONLY, authenticated — the server
+          // resolves the member from the session JWT.
+          const checkin = await this.callRest('/attendance/member-checkin', {
             method: 'POST',
             body: JSON.stringify({ qr_token: qrObj.qr_token })
           });
 
           if (stream) stream.getTracks().forEach((track) => track.stop());
           statusEl.classList.add('hidden');
+          const bannerText = document.getElementById('pf-qr-banner-text');
+          if (bannerText) {
+            bannerText.textContent = checkin && checkin.already_checked_in
+              ? 'Already checked in today'
+              : 'Attendance marked';
+          }
           banner.classList.remove('hidden');
           banner.classList.add('flex');
 

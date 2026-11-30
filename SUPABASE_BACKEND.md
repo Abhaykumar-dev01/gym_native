@@ -4,11 +4,11 @@ No Express. No Render. No MongoDB. The whole backend is Supabase:
 Postgres (tables + RLS + RPC) + Supabase Auth + Edge Functions (Deno).
 The frontend is static HTML/JS and talks to Supabase directly.
 
-> Status: **built, type-checked, not run against a live project.**
-> `deno check` passes on all 17 function files, 11 Deno unit tests pass,
+> Status: **built, type-checked, security-audit patched (2026-12-01, see AUDIT.md §9) — not run against a live project.**
+> `deno check` passes on all 26 function files, 43 Deno unit tests pass,
 > but no migration has ever executed on real Postgres and no end-to-end
 > call has ever been made. Do not treat this as production-ready until
-> the verification steps in §7 are done on a throwaway project.
+> the live checks in AUDIT.md §9 are done on a throwaway project.
 
 ## 1. Architecture — what lives where
 
@@ -24,14 +24,15 @@ Supabase Auth ──► profiles table (role, permissions, member_id/provider_id
   │     SECURITY DEFINER, role-checked inside, audit-logged
   ├─► Edge Functions /functions/v1/<fn>   writes & custom logic
   │     seed, qr-checkin, qr-payload, register-member, renew-member,
-  │     messages, invoice-view, nightly-job, command (generic dispatcher)
+  │     messages, invoice-view, nightly-job, command (generic dispatcher),
+  │     login (rate-limited sign-in), audit-log (failure audit rows)
   └─► pg_cron ──► nightly-job function     00:05 IST daily
 ```
 
 | Concern | Where | Why |
 |---|---|---|
-| Data | Postgres, 18 tables (`001_schema.sql`) | Same schema as the Express migration; `_id` uuid PKs, `numeric(19,4)` money, `jsonb` flexible fields |
-| Row security | RLS (`002_rls.sql`, 63 policies) | Default-deny; members see only their own rows, staff branch-scoped, owner full, kiosk no direct table access |
+| Data | Postgres, 20 tables (`001_schema.sql` 18 + `profiles` + `login_attempts`) | Same schema as the Express migration; `_id` uuid PKs, `numeric(19,4)` money, `jsonb` flexible fields |
+| Row security | RLS (`002_rls.sql`, 62 policies + least-privilege grants) | Default-deny; members see only their own rows, staff branch-scoped, owner full, kiosk no direct table access |
 | Complex reads | RPC (`003_rpc.sql`, 14 functions) | The old `QueryService` handlers as SQL; also the audit-logging point for reads |
 | Writes & custom logic | Edge Functions (`supabase/functions/`) | Registration, renewal, QR, WhatsApp, invoices, seed, nightly job, generic commands |
 | Identity | Supabase Auth (email/password) | Replaces custom JWT/bcrypt; `profiles` maps auth users to app roles |
@@ -55,20 +56,15 @@ Supabase Auth ──► profiles table (role, permissions, member_id/provider_id
   'staff'`; `member` is `userType: 'member'`. Permissions keep the old
   flag names (`can_view_analytics`, `can_manage_billing`,
   `can_view_demographics`, `can_log_kiosk_attendance`).
-- Login rate limiting is **DB-backed** (`login_attempts` table,
-  `supabase/functions/_shared/rate_limit_table.sql` — apply it as a
-  migration): 5 attempts / 15 min / IP, same message as the old
-  `express-rate-limit`. Account lockout lives on `members.auth` jsonb:
-  5 failed attempts → locked 15 min, same semantics as before.
-- The seed creates Auth users via the admin API (service_role) with the
-  same passwords as the Express seed.
+- Login goes through the **`login` Edge Function** (`supabase/functions/login/`), which enforces the rate limit + lockout around `signInWithPassword` — the frontend never signs in directly. Rate limiting is **DB-backed** (`login_attempts` table, `supabase/migrations/005_login_attempts.sql`): 5 attempts / 15 min / IP. Account lockout lives on `members.auth` jsonb: 5 failed attempts → locked 15 min, same semantics as before. All seeded users and newly registered members have `must_change_password=true` and must change their password on first login (via the login function's change-password action).
+- The seed creates Auth users via the admin API (service_role); all four seed passwords come from env vars (`SEED_OWNER_PASSWORD`, `SEED_KIOSK_PASSWORD`, `SEED_STAFF_PASSWORD`, `SEED_MEMBER_PASSWORD`), each ≥8 chars, fail closed if unset. Re-running the seed never resets passwords.
 
 ### Read-audit logging
 
 - Every RPC call inserts one row into `api_audit_logs` (`type='rpc'`,
-  `code`=function name, 200/403/500) via `_audit_rpc`, including failures.
-- Every Edge Function call logs via `_shared/audit.ts` (`log_api_audit`,
-  `type` = function name). The audit insert never fails the request.
+  `code`=function name, 200) via `_audit_rpc`. Failure rows cannot be written in-transaction (PostgREST rolls them back), so the frontend logs RPC 403/500s out-of-band via the `audit-log` Edge Function. Anonymous audit rows are throttled in `_audit_rpc` (at most one row per code per 60 s for anonymous callers).
+- Every Edge Function call logs via `_shared/audit.ts` (`recordAudit`,
+  `type` = function name, success + failure). The audit insert never fails the request.
 - `seq` comes from the Postgres sequence `api_audit_logs_seq_seq`
   (survives restarts — the old in-memory counters reset on restart).
   `code_seq` is per-code `MAX+1` with a documented race caveat.
@@ -88,12 +84,12 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | Old Express route | New endpoint | Notes |
 |---|---|---|
 | `GET /api/health` | *(none)* | No equivalent. Check the project in the Supabase dashboard, or call `q_all_branches`. |
-| `POST /api/auth/login` | `supabase.auth.signInWithPassword()` | DB-backed rate limit + lockout enforced in the login flow (see §1). |
+| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. |
 | `GET /api/auth/me` | `supabase.auth.getUser()` + `profiles` row | Frontend `normalizeUser()` reads role from `app_metadata`. |
 | `POST /api/auth/logout` | `supabase.auth.signOut()` | No cookies any more. |
 | `POST /api/query {code}` | `POST /rest/v1/rpc/<q_name>` | See CQRS table below. |
 | `POST /api/command {code}` | `POST /functions/v1/command {code, params}` | Same whitelist + validation. |
-| `POST /api/seed` | `POST /functions/v1/seed` | Same `x-seed-token` gate. |
+| `POST /api/seed` | `POST /functions/v1/seed` | Same `x-seed-token` gate. All four seed passwords from env vars; re-running never resets passwords. |
 | `GET /api/branches` | `GET /rest/v1/gym_branches` or `q_all_branches` | RLS allows any authenticated role. |
 | `GET /api/plans` | `GET /rest/v1/membership_plans` or `q_all_plans` | |
 | `GET /api/members` | `POST /rest/v1/rpc/q_all_members` | Staff, `can_view_demographics`. |
@@ -105,16 +101,17 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | `PUT /api/members/me/subscription` | `POST /functions/v1/command {code:'CMD_TOGGLE_AUTO_RENEW'}` | |
 | `PUT /api/members/me/profile` | `POST /functions/v1/command {code:'CMD_UPDATE_MY_PROFILE'}` | |
 | `GET /api/owner/dashboard` | `POST /rest/v1/rpc/q_owner_dashboard` | Staff, `can_view_analytics`. |
-| `GET /api/branches/:id/qr-payload` | `GET /functions/v1/qr-payload?branch_id=...` | Anonymous. |
-| `GET /api/invoices/:id/view` | `GET /functions/v1/invoice-view?invoice_id=...` | Returns the printable HTML page. |
-| `GET /api/messages/recent` | `GET /functions/v1/messages?limit=&type=&member_id=` | Staff, `can_view_demographics`. |
-| `POST /api/messages/:id/resend` | `POST /functions/v1/messages {action:'resend', id}` | Staff, `can_manage_billing`. |
+| `GET /api/branches/:id/qr-payload` | `GET /functions/v1/qr-payload?branch_id=...` | Anonymous; the 10-min signed token is the credential. |
+| `GET /api/invoices/:id/view` | `GET /functions/v1/invoice-view?invoice_id=...&exp=...&sig=...` | HMAC-signed link, 7-day expiry (403 on bad/expired token). Returns the printable HTML page. |
+| `GET /api/messages/recent` | `GET /functions/v1/messages?limit=&type=&member_id=` | Staff, `can_view_demographics`. Messages are stored redacted (no passwords). |
+| `POST /api/messages/:id/resend` | `POST /functions/v1/messages {action:'resend', id}` | Staff, `can_manage_billing`. Returns `{ok, url}` only; scoped to the caller's branches. |
 | `POST /api/attendance/member-checkin` | `POST /functions/v1/qr-checkin {qr_token}` | Authenticated; member taken from the JWT. |
 | `GET /api/alerts/retention` | `POST /rest/v1/rpc/q_retention_alerts` | |
 | `GET /api/alerts/expiry` | `POST /rest/v1/rpc/q_expiring_memberships` | |
 | `POST /api/alerts/expiry/log` | `POST /functions/v1/command {code:'CMD_LOG_EXPIRY_REMINDER'}` | |
 | `PUT /api/plans/:planId` | `POST /functions/v1/command {code:'CMD_UPDATE_PLAN'}` | |
-| `POST /api/admin/run-nightly-job` | `POST /functions/v1/nightly-job` | Requires service_role key or `x-nightly-secret`. |
+| `POST /api/admin/run-nightly-job` | `POST /functions/v1/nightly-job` | Requires `x-nightly-secret` only. |
+| *(none — new)* | `POST /functions/v1/audit-log {type, code, status}` | Authenticated; the frontend calls it on RPC 403/500s. |
 
 ### CQRS query codes → RPC
 
@@ -159,14 +156,14 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 ### 3b. Run the migrations (SQL editor, in order)
 
 1. `supabase/migrations/001_schema.sql` — 18 tables.
-2. `supabase/functions/_shared/rate_limit_table.sql` — `login_attempts`
+2. `supabase/migrations/005_login_attempts.sql` — `login_attempts`
    table + `api_audit_logs_seq_seq` sequence (the rate limiter and the
-   audit helper need them).
+   audit helper need them). RLS enabled with no policies (deny-all).
 3. `supabase/migrations/002_rls.sql` — `profiles` table + RLS on all 19
-   tables (63 policies).
+   tables (62 policies) + least-privilege grants.
 4. `supabase/migrations/003_rpc.sql` — 14 RPC functions.
 5. `supabase/migrations/004_cron.sql` — **after** deploying functions
-   (see 3d): fill in `<PROJECT_REF>` and `<SERVICE_ROLE_KEY>`, then run.
+   (see 3d): fill in `<PROJECT_REF>` and `<NIGHTLY_JOB_SECRET>`, then run.
 
 ### 3c. Deploy the Edge Functions
 
@@ -174,8 +171,10 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 npx supabase login
 npx supabase link --project-ref <PROJECT_REF>
 npx supabase functions deploy seed qr-checkin qr-payload register-member \
-  renew-member messages invoice-view nightly-job command
+  renew-member messages invoice-view nightly-job command login audit-log
 ```
+
+`verify_jwt = false` is set in `supabase/config.toml` for the seven anonymous functions (`qr-checkin`, `invoice-view`, `command`, `login`, `seed`, `nightly-job`, `qr-payload`) — anonymous calls carry no `Authorization` header, so the gateway would 401 them otherwise. Every other function keeps the default (JWT verification ON).
 
 ### 3d. Environment variables (Supabase dashboard → Edge Functions → Secrets)
 
@@ -188,6 +187,9 @@ npx supabase functions deploy seed qr-checkin qr-payload register-member \
 | `SEED_TOKEN` | Random string — gates the seed function |
 | `SEED_OWNER_PASSWORD` | 8+ chars — owner's login password |
 | `SEED_KIOSK_PASSWORD` | 8+ chars — kiosk login password |
+| `SEED_STAFF_PASSWORD` | 8+ chars — staff login password |
+| `SEED_MEMBER_PASSWORD` | 8+ chars — member login password |
+| `INVOICE_LINK_SECRET` | Optional — HMAC key for invoice links (falls back to `ENCRYPTION_KEY`) |
 | `QR_TOKEN_TTL_SECONDS` | `600` (optional) |
 | `PUBLIC_URL` | `https://<ref>.supabase.co` — invoice links point here |
 | `FRONTEND_URL` | Your frontend URL — CORS origin for functions |
@@ -196,7 +198,7 @@ npx supabase functions deploy seed qr-checkin qr-payload register-member \
 ### 3e. Enable pg_cron + pg_net (dashboard → Database → Extensions)
 
 Enable `pg_cron` and `pg_net`, then run `004_cron.sql` with the real
-project ref and service_role key. The cron fires at **18:35 UTC = 00:05
+project ref and `NIGHTLY_JOB_SECRET` (never the service_role key). The cron fires at **18:35 UTC = 00:05
 IST** (pg_cron has no per-job timezone).
 
 ### 3f. Frontend
@@ -222,10 +224,11 @@ Then sign in as `owner@gym.com` / `SEED_OWNER_PASSWORD` and check the
 owner dashboard loads; open the kiosk page and confirm the QR code shows.
 
 Seed accounts are the same as the Express version: owner `owner@gym.com`,
-kiosk `kiosk@gym.com`, staff Alex Morgan `staff@gym.com` / `Staff@123`,
-members Maya Thompson `member@gym.com` / `Member@123` (MEM-100001) and
-Aarav Verma `aarav@gym.com` / `Member@123` (MEM-100002). Change the
-staff/member passwords after first login — they are public defaults.
+kiosk `kiosk@gym.com`, staff Alex Morgan `staff@gym.com`, members Maya
+Thompson `member@gym.com` (MEM-100001) and Aarav Verma `aarav@gym.com`
+(MEM-100002). Their passwords come from the `SEED_*_PASSWORD` env vars —
+all seeded users have `must_change_password=true` and must change their
+password on first login. Re-running the seed never resets passwords.
 
 ## 4. What it costs
 
@@ -269,6 +272,23 @@ the caps to 8 GB / 250 GB egress.
 11. **Role routing depends on `app_metadata`** (see §1). If metadata is
     missing, the frontend falls through to the staff dashboard. The seed
     sets it; re-run the seed to resync.
+12. **Login is an Edge Function** (`login`): rate limiting + lockout are
+    enforced there; the frontend never calls `signInWithPassword`
+    directly. The function also handles forced password changes
+    (`must_change_password` on `profiles`).
+13. **Invoice links are HMAC-signed** (`invoice_id`, 7-day expiry); the
+    old raw-UUID link no longer works.
+14. **Guest pass codes are 128-bit random** (hash stored only); the old
+    16-bit codes will not redeem.
+15. **WhatsApp messages are stored redacted** (no passwords); resend
+    returns `{ok, url}` only.
+16. **Audit logging covers failures too** (frontend `audit-log`
+    function) and every Edge Function; anonymous audit rows are throttled
+    (one per code per 60 s).
+17. **`verify_jwt = false` for the seven anonymous functions**
+    (`qr-checkin`, `invoice-view`, `command`, `login`, `seed`,
+    `nightly-job`, `qr-payload`); authenticated functions keep JWT
+    verification on.
 
 ## 6. Honest limitations — what was NOT verified
 
@@ -299,3 +319,5 @@ the caps to 8 GB / 250 GB egress.
   There is no Render-style 60-second sleep, but the first call of the day
   is slower than the rest.
 - **No platform rate limit** on PostgREST/RPC (see §1).
+- **Security audit (2026-12-01) + patch:** see AUDIT.md §9. The audit's
+  blockers are fixed in code; the live checks listed there are still open.

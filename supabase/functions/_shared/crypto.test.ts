@@ -36,12 +36,12 @@ Deno.test("SHA-256 (raw) matches Node crypto for a known input", async () => {
 });
 
 Deno.test("hash() matches Node crypto (trim + lowercase, as Express CryptoService)", async () => {
-  // Node: createHash('sha256').update('Member@123'.trim().toLowerCase()).digest('hex')
+  // Node: createHash('sha256').update('Member#456'.trim().toLowerCase()).digest('hex')
   assertEquals(
-    await sha256Hex("Member@123"),
-    "4e8f96bf99f7066b395e22560f6dbb87afd20f4e12ba8a9cde01ea66163fd24d",
+    await sha256Hex("Member#456"),
+    "9e03e6c161794d20659ce70e5404d916d58f941b5190937a34dbda423f81e11b",
   );
-  assertEquals(await sha256Hex("  MEMBER@123  "), await sha256Hex("member@123"));
+  assertEquals(await sha256Hex("  MEMBER#456  "), await sha256Hex("member#456"));
   // Node: hash('member@gym.com')
   assertEquals(
     await sha256Hex("member@gym.com"),

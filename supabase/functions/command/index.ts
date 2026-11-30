@@ -30,7 +30,10 @@
 import { ApiError, errorResponse, handleOptions, isValidUuid, jsonResponse, parseJsonBody } from "../_shared/http.ts";
 import {
   callerEntityId,
+  checkRateLimit,
   getCallerProfile,
+  getClientIp,
+  recordRateLimitAttempt,
   requirePermission,
   type CallerProfile,
 } from "../_shared/auth.ts";
@@ -339,6 +342,7 @@ Deno.serve(async (req: Request) => {
   let service: SupabaseClient | null = null;
   let commandCode = "UNKNOWN";
   let userId: string | null = null;
+  const ip = getClientIp(req);
   try {
     if (req.method !== "POST") {
       throw new ApiError("Method not allowed.", 405);
@@ -370,6 +374,17 @@ Deno.serve(async (req: Request) => {
       if (entry.permission) {
         requirePermission(profile, entry.permission);
       }
+    } else if (commandCode === "CMD_GUEST_CHECKIN") {
+      // H9: the anonymous guest-checkin path is rate-limited per IP
+      // (login_attempts, purpose 'guest-checkin'): 5 failed attempts /
+      // 15 min / IP -> 429. Only failures are recorded (see the catch
+      // below), so a busy kiosk redeeming real passes is never throttled.
+      const rate = await checkRateLimit(service, ip, "guest-checkin");
+      if (!rate.allowed) {
+        throw new ApiError("Too many guest check-in attempts. Please try again in 15 minutes.", 429, {
+          retry_after_ms: rate.retryAfterMs,
+        });
+      }
     }
 
     const rawResult = await entry.handler(service, params, profile);
@@ -384,10 +399,19 @@ Deno.serve(async (req: Request) => {
   } catch (err) {
     const statusCode = err instanceof ApiError ? err.statusCode : 400;
     if (service) {
+      // H9: a failed anonymous guest check-in counts once toward the
+      // per-IP limit (429s themselves are never recorded).
+      if (commandCode === "CMD_GUEST_CHECKIN" && statusCode !== 429) {
+        try {
+          await recordRateLimitAttempt(service, ip, "guest-checkin");
+        } catch (_e) {
+          // Never let the rate-limit bookkeeping mask the real error.
+        }
+      }
       await recordAudit(service, { type: "command", code: commandCode, statusCode, userId });
     }
     if (err instanceof ApiError) {
-      return jsonResponse(req, { success: false, error: err.message }, err.statusCode);
+      return jsonResponse(req, { success: false, error: err.message, ...(err.details ?? {}) }, err.statusCode);
     }
     return errorResponse(req, err);
   }

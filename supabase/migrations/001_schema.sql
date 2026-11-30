@@ -103,6 +103,16 @@ CREATE TABLE IF NOT EXISTS gym_usage_logs (
 CREATE INDEX IF NOT EXISTS idx_usage_member_checkin
   ON gym_usage_logs (member_id, checkin_at);
 CREATE INDEX IF NOT EXISTS idx_usage_checkin_at ON gym_usage_logs (checkin_at);
+-- M5 (audit fix): same-day duplicate check-in guard. The check-in flow
+-- inserts one row per member per calendar day; a second insert for the
+-- same member/day now fails with unique-violation 23505, which the
+-- check-in Edge Function maps to `already_checked_in`. NOTE: the date
+-- is taken in the DATABASE timezone (UTC on hosted Supabase), not IST —
+-- a check-in just after IST midnight can land on the previous UTC date.
+-- If that ever matters, switch to ((checkin_at AT TIME ZONE
+-- 'Asia/Kolkata')::date) here and in the guard query.
+CREATE UNIQUE INDEX IF NOT EXISTS gym_usage_logs_member_day_uidx
+  ON gym_usage_logs (member_id, (checkin_at::date));
 
 CREATE TABLE IF NOT EXISTS member_activity_logs (
   _id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -239,7 +249,6 @@ CREATE TABLE IF NOT EXISTS whatsapp_messages (
   member_id uuid REFERENCES members (_id),
   member_code text NOT NULL DEFAULT '',
   member_name text NOT NULL DEFAULT '',
-  phone_digits text NOT NULL DEFAULT '',
   type text NOT NULL,
   message text NOT NULL DEFAULT '',
   whatsapp_url text NOT NULL DEFAULT '',

@@ -6,7 +6,9 @@
  *   - window.PULSEFIT_SUPABASE_URL / window.PULSEFIT_SUPABASE_ANON_KEY
  *     (set by supabase-config.js — see supabase-config.example.js), and
  *   - window.supabase from the supabase-js UMD build
- *     (https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js)
+ *     (vendored locally: frontend/vendor/supabase-js-2.119.2.min.js —
+ *     the jsDelivr copy is dynamically generated, so it is vendored
+ *     rather than SRI-pinned; see L18)
  *
  * Load order in every HTML page:
  *   supabase-config.js -> supabase-js UMD -> supabase-client.js -> page script
@@ -32,7 +34,8 @@
  *   POST /api/attendance/member-checkin (member QR scan)
  *                               -> POST /functions/v1/qr-checkin {qr_token}
  *                                  (authenticated; member taken from the JWT)
- *   GET  /api/invoices/:id/view -> invoiceViewUrl(id) — open in a new tab
+ *   GET  /api/invoices/:id/view -> signed link from the server (see
+ *   service.ts invoiceViewUrl) — open in a new tab
  *
  * Auth model: the Supabase session JWT goes out as
  *   Authorization: Bearer <token>  +  apikey: <anon key>
@@ -103,14 +106,74 @@
 
   var _client = null;
 
+  // L6 — "Remember me" storage choice. The choice is a non-secret
+  // preference kept in localStorage ('pulsefit_remember_me' = '1'/'0',
+  // default off). It is read here at client creation time so every page
+  // (login + all dashboards) uses the same storage.
+  //
+  // Why a storage adapter instead of literal `persistSession: false`:
+  // with persistSession false, supabase-js keeps the session in memory
+  // only, so it would not survive the login -> dashboard navigation and
+  // every sign-in would bounce straight back to the login page. The
+  // security property L6 wants is "no session beyond the tab unless the
+  // user asked to be remembered", and the storage backend is what
+  // enforces that: unchecked -> sessionStorage (tab-scoped, dies with
+  // the tab); checked -> the default localStorage (survives tab close).
+  // persistSession therefore stays true so the session survives
+  // navigation; the Remember-me checkbox selects the storage. See
+  // setRememberMe() below.
+  var _rememberMe = false;
+  try {
+    _rememberMe = window.localStorage.getItem('pulsefit_remember_me') === '1';
+  } catch (e) {
+    _rememberMe = false;
+  }
+
+  // sessionStorage-backed storage adapter for supabase-js (tab-scoped).
+  var _sessionStorageAdapter = {
+    getItem: function (key) {
+      try {
+        return window.sessionStorage.getItem(key);
+      } catch (e) {
+        return null;
+      }
+    },
+    setItem: function (key, value) {
+      try {
+        window.sessionStorage.setItem(key, value);
+      } catch (e) {}
+    },
+    removeItem: function (key) {
+      try {
+        window.sessionStorage.removeItem(key);
+      } catch (e) {}
+    }
+  };
+
+  // L6: record the user's Remember-me choice (call before sign-in).
+  // Drops the cached client so the next sb() call recreates it with the
+  // matching storage. Safe to call pre-login (no live session exists
+  // yet at that point); dashboards never call it.
+  function setRememberMe(remember) {
+    _rememberMe = !!remember;
+    try {
+      window.localStorage.setItem('pulsefit_remember_me', _rememberMe ? '1' : '0');
+    } catch (e) {}
+    _client = null;
+  }
+
   // The lazily-created supabase-js client (null when not configured).
   function sb() {
     if (_client) return _client;
     if (!isConfigured()) return null;
     if (!window.supabase || typeof window.supabase.createClient !== 'function') {
-      throw new Error('Supabase JS library failed to load from the CDN. Check your connection and reload the page.');
+      throw new Error('Supabase JS library failed to load. Check your connection and reload the page.');
     }
-    _client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    // L6: explicit auth options. persistSession stays true (see note
+    // above); the Remember-me choice selects the storage backend.
+    var authOptions = { persistSession: true, autoRefreshToken: true };
+    if (!_rememberMe) authOptions.storage = _sessionStorageAdapter;
+    _client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: authOptions });
     return _client;
   }
 
@@ -172,17 +235,25 @@
 
     if (res.status === 401 && !opts.anon) {
       if (!window.location.pathname.endsWith('/index.html')) {
-        window.location.replace('/index.html');
+        window.location.replace('./index.html');
       }
       throw new Error('Your session has expired. Please sign in again.');
     }
 
     if (opts.expect === 'text') {
-      if (!res.ok) throw new Error('Request failed (' + res.status + ')');
+      if (!res.ok) {
+        var textErr = new Error('Request failed (' + res.status + ')');
+        textErr.status = res.status;
+        throw textErr;
+      }
       return res.text();
     }
     if (opts.expect === 'none') {
-      if (!res.ok) throw new Error('Request failed (' + res.status + ')');
+      if (!res.ok) {
+        var noneErr = new Error('Request failed (' + res.status + ')');
+        noneErr.status = res.status;
+        throw noneErr;
+      }
       return null;
     }
 
@@ -190,9 +261,49 @@
       return {};
     });
     if (!res.ok) {
-      throw new Error((data && (data.message || data.error)) || 'Request failed (' + res.status + ')');
+      // H6 / C1: keep the HTTP status and the response body on the
+      // error so callers can react (login rate-limit/lockout handling)
+      // and so query()/command() can report failures to the audit log.
+      var httpErr = new Error((data && (data.message || data.error)) || 'Request failed (' + res.status + ')');
+      httpErr.status = res.status;
+      httpErr.details = data;
+      throw httpErr;
     }
     return data;
+  }
+
+  // H6 — failure audit, frontend side. The RPC failure rows the SQL
+  // `_audit_rpc` handler writes are rolled back when the RPC re-raises,
+  // so the frontend reports failed RPC/function calls out-of-band to the
+  // audit-log Edge Function (POST /functions/v1/audit-log, sibling-owned).
+  // Fire-and-forget: never blocks, never throws, and never sends request
+  // bodies, phones, passwords, tokens, or keys — only {type, code,
+  // status}. Skipped silently when there is no session (an anonymous
+  // caller has nothing to attribute the row to, and the call itself
+  // would fail auth). Uses raw fetch, not api(), so a failure here can
+  // never recurse into itself.
+  function reportRpcFailure(code, status) {
+    try {
+      if (!isConfigured() || typeof status !== 'number' || status < 400) return;
+      var client = sb();
+      if (!client) return;
+      client.auth
+        .getSession()
+        .then(function (res) {
+          var session = res && res.data && res.data.session;
+          if (!session || !session.access_token) return null;
+          return fetch(SUPABASE_URL + '/functions/v1/audit-log', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: 'Bearer ' + session.access_token
+            },
+            body: JSON.stringify({ type: 'rpc', code: code, status: status })
+          });
+        })
+        .catch(function () {});
+    } catch (e) {}
   }
 
   // Flatten a Supabase Auth user into the shape the old /api/auth/me
@@ -217,7 +328,10 @@
       userType: md.userType || md.user_type || null,
       role: md.role || null,
       permissions: md.permissions || {},
-      branch_id: md.branch_id || null
+      branch_id: md.branch_id || null,
+      // H7: carried through when the auth/login flow puts it in metadata
+      // (the profiles-row value is fetched separately via fetchProfile()).
+      must_change_password: md.must_change_password === true
     };
   }
 
@@ -231,15 +345,93 @@
   }
 
   // Replaces POST /api/auth/login. Returns the normalized user.
-  // (The old login accepted an optional userType; it was always null from
-  // the login page, and the role now comes from user metadata instead.)
+  //
+  // C1: sign-in goes through the login Edge Function
+  // (POST /functions/v1/login {email, password}), NOT through
+  // client.auth.signInWithPassword() directly — the function enforces
+  // the rate limit + account lockout that the old direct call bypassed.
+  // Contract (sibling-owned function): 200 returns
+  // {access_token, refresh_token, user, profile}; the tokens are handed
+  // to client.auth.setSession() and the flow then proceeds exactly as
+  // the old direct sign-in did. Errors keep their HTTP status on the
+  // thrown error (see api()): 429 rate-limited (details may carry
+  // retry_after_ms), 403 locked (details may carry locked_until),
+  // 401 invalid credentials.
+  //
+  // The returned user carries two extra fields for the H7 forced-change
+  // flow: `profile` (the profiles row the function returned) and
+  // `mustChangePassword` (profile.must_change_password === true).
+  // login.js checks mustChangePassword before redirecting anywhere.
   async function signIn(email, password) {
+    requireClient();
+    var res = await api('/functions/v1/login', {
+      method: 'POST',
+      body: { email: email, password: password },
+      anon: true
+    });
+    if (!res || !res.access_token || !res.refresh_token || !res.user) {
+      throw new Error('Authentication failed.');
+    }
     var client = requireClient();
-    var res = await client.auth.signInWithPassword({ email: email, password: password });
-    if (res.error) throw new Error(res.error.message || 'Authentication failed.');
-    var user = normalizeUser(res.data.user);
+    var sessionRes = await client.auth.setSession({
+      access_token: res.access_token,
+      refresh_token: res.refresh_token
+    });
+    if (sessionRes.error) throw new Error(sessionRes.error.message || 'Authentication failed.');
+    var user = normalizeUser(res.user);
     if (!user) throw new Error('Authentication failed.');
+    user.profile = res.profile || null;
+    user.mustChangePassword = !!(res.profile && res.profile.must_change_password === true);
     return user;
+  }
+
+  // H7: change the signed-in user's password via the login Edge
+  // Function (same function, change-password action; the session token
+  // is sent as Authorization by api()). 200 returns {ok: true}.
+  // The function clears profiles.must_change_password on success.
+  async function changePassword(newPassword) {
+    requireClient();
+    var res = await api('/functions/v1/login', {
+      method: 'POST',
+      body: { action: 'change-password', new_password: newPassword }
+    });
+    if (res && res.ok === false) throw new Error(res.error || 'Could not change password.');
+    return res;
+  }
+
+  // H7: fetch the signed-in user's own profiles row (the own-row SELECT
+  // policy permits this; no other member's row is readable). Returns
+  // {must_change_password, ...} or null when there is no session, no
+  // row, or the read fails. Never throws — callers treat "unknown" as
+  // "no forced change" so a profiles-read outage cannot lock every
+  // dashboard out (the login flow itself already enforces the flag).
+  async function fetchProfile() {
+    try {
+      var session = await getSession();
+      if (!session || !session.user || !session.user.id) return null;
+      var rows = await api(
+        '/rest/v1/profiles?select=must_change_password,role&id=eq.' +
+          encodeURIComponent(session.user.id),
+        { method: 'GET' }
+      );
+      if (Array.isArray(rows) && rows.length > 0) return rows[0];
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // H7: dashboard-load enforcement. Returns true when the signed-in
+  // user must change their password before using a dashboard; callers
+  // redirect to the change-password screen (index.html?change_password=1)
+  // and return early. Never throws.
+  async function mustChangePassword() {
+    try {
+      var profile = await fetchProfile();
+      return !!(profile && profile.must_change_password === true);
+    } catch (e) {
+      return false;
+    }
   }
 
   // Replaces POST /api/auth/logout.
@@ -270,10 +462,19 @@
 
   // Replaces POST /api/query {code, params}. Returns the RPC result
   // directly (PostgREST does not wrap it in {success, data}).
+  // H6: a failed call is reported to the audit-log function (best
+  // effort, never blocking) before the error is re-thrown.
   async function query(code, params) {
     var fn = QUERY_RPC_MAP[code];
     if (!fn) throw new Error('Unknown query code: ' + code);
-    return api('/rest/v1/rpc/' + fn, { method: 'POST', body: toRpcParams(params) });
+    try {
+      return await api('/rest/v1/rpc/' + fn, { method: 'POST', body: toRpcParams(params) });
+    } catch (err) {
+      if (err && typeof err.status === 'number' && err.status >= 400) {
+        reportRpcFailure(code, err.status);
+      }
+      throw err;
+    }
   }
 
   // Unwrap a command-function result into the payload the old gateway
@@ -291,15 +492,24 @@
   }
 
   // Replaces POST /api/command {code, params}. opts: {anon}.
+  // H6: a failed call is reported to the audit-log function (best
+  // effort, never blocking) before the error is re-thrown.
   async function command(code, params, opts) {
     opts = opts || {};
     var fn = COMMAND_FN_MAP[code] || 'command';
-    var res = await api('/functions/v1/' + fn, {
-      method: 'POST',
-      body: { code: code, params: params || {} },
-      anon: !!opts.anon
-    });
-    return unwrapCommandResult(res, code);
+    try {
+      var res = await api('/functions/v1/' + fn, {
+        method: 'POST',
+        body: { code: code, params: params || {} },
+        anon: !!opts.anon
+      });
+      return unwrapCommandResult(res, code);
+    } catch (err) {
+      if (err && typeof err.status === 'number' && err.status >= 400) {
+        reportRpcFailure(code, err.status);
+      }
+      throw err;
+    }
   }
 
   // --- Kiosk (anonymous: apikey only, NO Authorization header) ---
@@ -359,22 +569,18 @@
     return unwrapCommandResult(res, 'RESEND_MESSAGE');
   }
 
-  // Replaces GET /api/invoices/:invoiceId/view (returns HTML). No page
-  // calls it directly today — the WhatsApp messages carry the link — but
-  // open the returned URL in a new tab exactly as before.
-  function invoiceViewUrl(invoiceId) {
-    if (!isConfigured()) return '';
-    return SUPABASE_URL + '/functions/v1/invoice-view?invoice_id=' + encodeURIComponent(invoiceId);
-  }
-
   window.PulseFit = {
     isConfigured: isConfigured,
     sb: sb,
+    setRememberMe: setRememberMe,
     getSession: getSession,
     authHeaders: authHeaders,
     api: api,
     currentUser: currentUser,
     signIn: signIn,
+    changePassword: changePassword,
+    fetchProfile: fetchProfile,
+    mustChangePassword: mustChangePassword,
     signOut: signOut,
     query: query,
     command: command,
@@ -384,7 +590,6 @@
     qrPayload: qrPayload,
     recentMessages: recentMessages,
     resendMessage: resendMessage,
-    invoiceViewUrl: invoiceViewUrl,
     QUERY_RPC_MAP: QUERY_RPC_MAP,
     normalizeUser: normalizeUser
   };

@@ -3,8 +3,9 @@
 // Port of ExecutionLogService (server.js lines 2688-2715). Every query /
 // command execution is recorded in api_audit_logs with:
 //   seq        — from the Postgres sequence api_audit_logs_seq_seq (see
-//                _shared/rate_limit_table.sql — apply it as a migration;
-//                the 001_schema.sql table has no sequence/default of its own).
+//                supabase/migrations/005_login_attempts.sql, which also
+//                creates it with IF NOT EXISTS; the 001_schema.sql table
+//                has no sequence/default of its own).
 //                The sequence is SHARED with 003_rpc.sql, which creates it
 //                under this exact name for its _audit_rpc(); do not rename
 //                it or create a second sequence.

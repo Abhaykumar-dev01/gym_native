@@ -67,6 +67,89 @@ export async function sha256HexRaw(value: string): Promise<string> {
   return hexEncode(new Uint8Array(digest));
 }
 
+/**
+ * Constant-time string comparison (L12). Both inputs are SHA-256 hashed
+ * first so the comparison itself always runs over fixed-length digests;
+ * the digest bytes are then compared with an XOR accumulation loop (no
+ * early exit), so the timing does not depend on where the inputs differ.
+ * Use for secrets and HMAC signatures — never `===` on a secret.
+ */
+export async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+  const da = new Uint8Array(await crypto.subtle.digest("SHA-256", textEncoder.encode(a)));
+  const db = new Uint8Array(await crypto.subtle.digest("SHA-256", textEncoder.encode(b)));
+  if (da.length !== db.length) return false;
+  let diff = 0;
+  for (let i = 0; i < da.length; i++) diff |= da[i] ^ db[i];
+  return diff === 0;
+}
+
+/** HMAC-SHA-256 hex of `message` under `key` (key = UTF-8 bytes of the string). */
+export async function hmacSha256Hex(key: string, message: string): Promise<string> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, textEncoder.encode(message));
+  return hexEncode(new Uint8Array(sig));
+}
+
+const TEMP_PASSWORD_CHARS =
+  "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*";
+/**
+ * Random temporary password (H2). `crypto.getRandomValues`, 12 chars by
+ * default, alphanumeric + symbols. Ambiguous characters (I, l, O, 0, 1)
+ * are left out so the password survives being read off a phone screen.
+ */
+export function generateTemporaryPassword(length = 12): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (const b of bytes) out += TEMP_PASSWORD_CHARS[b % TEMP_PASSWORD_CHARS.length];
+  return out;
+}
+
+/**
+ * Guest-pass code (H9). 16 random bytes (>= 128-bit entropy) from
+ * `crypto.getRandomValues`, uppercase hex, prefixed `GP-`. The plaintext
+ * code is returned to the caller ONCE; only its SHA-256 hash is stored
+ * (see hashGuestPassCode).
+ */
+export function generateGuestPassCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return "GP-" + hexEncode(bytes).toUpperCase();
+}
+
+/**
+ * Hash a presented guest-pass code for storage/lookup. Raw SHA-256 hex
+ * (no trim/lower-case normalisation beyond the caller's own
+ * trim().toUpperCase() — the code alphabet is uppercase hex, so the
+ * hash is stable across generation and redemption).
+ */
+export async function hashGuestPassCode(code: string): Promise<string> {
+  return await sha256HexRaw(code.trim().toUpperCase());
+}
+
+/**
+ * Signing key for invoice links (M6). INVOICE_LINK_SECRET when set, else
+ * ENCRYPTION_KEY as the fallback (documented here and at the call site:
+ * the invoice link is only as secret as the key that signs it, and the
+ * fallback exists so existing deployments without the new variable keep
+ * working; set INVOICE_LINK_SECRET to rotate the invoice key without
+ * touching the encryption key).
+ */
+export function getInvoiceSigningKey(): string {
+  return Deno.env.get("INVOICE_LINK_SECRET") || Deno.env.get("ENCRYPTION_KEY") || "";
+}
+
+/** Invoice-link signature: HMAC-SHA-256(key, invoice_id + '.' + exp). */
+export async function signInvoiceLink(invoiceId: string, expUnix: number): Promise<string> {
+  const key = getInvoiceSigningKey();
+  if (!key) throw new Error("No invoice signing key configured (INVOICE_LINK_SECRET or ENCRYPTION_KEY).");
+  return await hmacSha256Hex(key, `${invoiceId}.${expUnix}`);
+}
+
 /** AES-256-CBC encrypt. Returns `iv_hex:cipher_hex` (same format as Node). */
 export async function encryptText(plainText: string, keyBytes?: Uint8Array): Promise<string> {
   const key = await importAesKey(keyBytes ?? getEncryptionKey());

@@ -14,27 +14,44 @@
 //   * 200 { member_id, membership_id, new_expiry_date, invoice_id,
 //     invoice_number, whatsapp: { url, message } | null }
 //     (whatsapp is null when the stored phone cannot be decrypted.)
+// Every call is audit-logged (M3). Accepts both the flat body and the
+// frontend command envelope { code, params } (the frontend routes
+// CMD_RENEW_MEMBERSHIP here).
 
-import { ApiError, errorResponse, handleOptions, isValidUuid, ok, parseJsonBody } from "../_shared/http.ts";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  ApiError,
+  errorResponse,
+  handleOptions,
+  isValidUuid,
+  ok,
+  parseJsonBody,
+  unwrapParams,
+} from "../_shared/http.ts";
 import { callerEntityId, getCallerProfile, requirePermission } from "../_shared/auth.ts";
+import { recordAudit } from "../_shared/audit.ts";
 import { getServiceClient } from "../_shared/supabase.ts";
 import { renewMemberSubscription } from "../_shared/service.ts";
 
 Deno.serve(async (req: Request) => {
   const options = handleOptions(req);
   if (options) return options;
+  let service: SupabaseClient | null = null;
+  let userId: string | null = null;
+  let statusCode = 200;
   try {
     if (req.method !== "POST") {
-      return errorResponse(req, new ApiError("Method not allowed.", 405));
+      throw new ApiError("Method not allowed.", 405);
     }
     const profile = await getCallerProfile(req);
     requirePermission(profile, "can_manage_billing");
-    const params = await parseJsonBody<Record<string, unknown>>(req);
+    userId = profile.id;
+    service = getServiceClient();
+    const params = unwrapParams(await parseJsonBody<Record<string, unknown>>(req));
 
     if (!isValidUuid(params.member_id) || !isValidUuid(params.plan_id)) {
       throw new ApiError("Valid member_id and plan_id are required.", 400);
     }
-    const service = getServiceClient();
     const result = await renewMemberSubscription(service, {
       member_id: String(params.member_id),
       plan_id: String(params.plan_id),
@@ -43,8 +60,23 @@ Deno.serve(async (req: Request) => {
       auto_renew: params.auto_renew !== undefined ? Boolean(params.auto_renew) : true,
       created_by: callerEntityId(profile),
     });
+    await recordAudit(service, {
+      type: "edge_function",
+      code: "renew-member",
+      statusCode: 200,
+      userId,
+    });
     return ok(req, result, 200);
   } catch (err) {
+    statusCode = err instanceof ApiError ? err.statusCode : 400;
+    if (service) {
+      await recordAudit(service, {
+        type: "edge_function",
+        code: "renew-member",
+        statusCode,
+        userId,
+      });
+    }
     return errorResponse(req, err);
   }
 });

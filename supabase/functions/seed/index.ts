@@ -1,30 +1,38 @@
 // PulseFit — seed Edge Function.
 //
-// POST /functions/v1/seed — gated by the `x-seed-token` header.
+// POST /functions/v1/seed — gated by the `x-seed-token` header (compared
+// in constant time, L12).
 //   * 403 'Seeding disabled: SEED_TOKEN is not set.' when SEED_TOKEN is unset.
 //   * 403 'Invalid seed token.' without / with a wrong token.
 //   * 201 { message: 'Seed verified/completed', branchId, planId, staffId,
 //     kioskStaffId, memberId, counts, auth_users_created } on success.
-//   * 500 when SEED_OWNER_PASSWORD / SEED_KIOSK_PASSWORD are missing or
-//     shorter than 8 chars (Express refused to start without them).
+//   * 500 when any SEED_*_PASSWORD is missing or shorter than 8 chars
+//     (fail closed — all five seed passwords come from env, H1; no
+//     password is hardcoded anywhere in this file).
 //
 // Creates the SAME seed data as Express seedInitialData (server.js):
 // branch LKO-01 Gomti Nagar Flagship, plan Annual Pro ₹15,000/yr, owner
-// owner@gym.com, kiosk kiosk@gym.com, staff Alex Morgan staff@gym.com /
-// Staff@123, members Maya Thompson MEM-100001 member@gym.com / Member@123
-// and Aarav Verma MEM-100002 aarav@gym.com / Member@123, 6 invoices, 79
-// usage logs. Idempotent: re-running returns the same counts.
+// owner@gym.com, kiosk kiosk@gym.com, staff Alex Morgan staff@gym.com,
+// members Maya Thompson MEM-100001 member@gym.com and Aarav Verma
+// MEM-100002 aarav@gym.com, 6 invoices, 79 usage logs. Idempotent:
+// re-running returns the same counts and NEVER resets a password or
+// clears a lockout (every row is insert-if-absent; the password hash is
+// set only on create).
 //
 // Supabase addition: each seed person also gets a Supabase Auth user
 // (same passwords, email_confirm: true) and a public.profiles row
 // (owner -> 'owner', kiosk -> 'kiosk', staff -> 'staff',
 // members -> 'member'), so they can sign in. Auth users are looked up
-// before creation, so a re-run creates none.
+// before creation, so a re-run creates none. Every seeded profile gets
+// must_change_password=true (H7) — the seed passwords are temporary
+// and must be changed on first login.
 
 import bcrypt from "bcryptjs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError, errorResponse, handleOptions, jsonResponse, ok } from "../_shared/http.ts";
-import { encryptText, sha256Hex } from "../_shared/crypto.ts";
+import { encryptText, sha256Hex, timingSafeEqual } from "../_shared/crypto.ts";
+import { setMustChangePassword } from "../_shared/auth.ts";
+import { recordAudit } from "../_shared/audit.ts";
 import { getServiceClient } from "../_shared/supabase.ts";
 
 type Db = SupabaseClient;
@@ -84,11 +92,11 @@ async function seedInitialData(db: Db) {
   const nowStr = now.toISOString();
   let authUsersCreated = 0;
 
-  // 1. Seed Branch
+  // 1. Seed Branch (scoped by branch_code — never a bare limit(1)).
   let { data: branch, error: branchErr } = await db
     .from("gym_branches")
     .select("_id")
-    .limit(1)
+    .eq("branch_code", "LKO-01")
     .maybeSingle();
   if (branchErr) throw new ApiError(branchErr.message, 500);
   if (!branch) {
@@ -108,11 +116,11 @@ async function seedInitialData(db: Db) {
   }
   const branchId = String(branch._id);
 
-  // 2. Seed Plan
+  // 2. Seed Plan (scoped by plan name — never a bare limit(1)).
   let { data: plan, error: planErr } = await db
     .from("membership_plans")
     .select("_id")
-    .limit(1)
+    .eq("name", "Annual Pro")
     .maybeSingle();
   if (planErr) throw new ApiError(planErr.message, 500);
   if (!plan) {
@@ -132,13 +140,24 @@ async function seedInitialData(db: Db) {
   }
   const planId = String(plan._id);
 
+  // H1: ALL seed passwords come from env and fail closed when unset or
+  // short — owner, kiosk, staff, and members alike. No password is
+  // hardcoded anywhere in this file.
   const seedOwnerPassword = Deno.env.get("SEED_OWNER_PASSWORD") ?? "";
   const seedKioskPassword = Deno.env.get("SEED_KIOSK_PASSWORD") ?? "";
+  const seedStaffPassword = Deno.env.get("SEED_STAFF_PASSWORD") ?? "";
+  const seedMemberPassword = Deno.env.get("SEED_MEMBER_PASSWORD") ?? "";
   if (!seedOwnerPassword || seedOwnerPassword.length < 8) {
     throw new ApiError("SEED_OWNER_PASSWORD must be set and be at least 8 characters.", 500);
   }
   if (!seedKioskPassword || seedKioskPassword.length < 8) {
     throw new ApiError("SEED_KIOSK_PASSWORD must be set and be at least 8 characters.", 500);
+  }
+  if (!seedStaffPassword || seedStaffPassword.length < 8) {
+    throw new ApiError("SEED_STAFF_PASSWORD must be set and be at least 8 characters.", 500);
+  }
+  if (!seedMemberPassword || seedMemberPassword.length < 8) {
+    throw new ApiError("SEED_MEMBER_PASSWORD must be set and be at least 8 characters.", 500);
   }
 
   const insertProvider = async (row: Record<string, unknown>) => {
@@ -196,6 +215,8 @@ async function seedInitialData(db: Db) {
     provider_id: String(staff._id),
     branch_ids: [branchId],
   });
+  // H7: seed passwords are temporary — force a change on first login.
+  await setMustChangePassword(db, ownerAuth.id, true);
 
   // 4. Seed Dedicated Kiosk Account (kiosk@gym.com; password from SEED_KIOSK_PASSWORD)
   const kioskHash = await sha256Hex("kiosk@gym.com");
@@ -246,51 +267,67 @@ async function seedInitialData(db: Db) {
     provider_id: String(kioskStaff._id),
     branch_ids: [branchId],
   });
+  // H7: seed passwords are temporary — force a change on first login.
+  await setMustChangePassword(db, kioskAuth.id, true);
 
-  // 4b. Seed / Force-Reset Mid-Level Staff Account (staff@gym.com / Staff@123)
+  // 4b. Seed Mid-Level Staff Account (staff@gym.com; password from
+  // SEED_STAFF_PASSWORD). Insert-if-absent like owner/kiosk/members:
+  // a re-run NEVER resets the stored password hash and NEVER clears
+  // failed_attempts/locked_until (the old upsert did both, silently
+  // resetting the staff DB password to a public default on every run).
   const staffMidHash = await sha256Hex("staff@gym.com");
-  const midPassHash = await bcrypt.hash("Staff@123", 10);
-  const midRow = {
-    provider_code: "STF-1003",
-    name: "Alex Morgan",
-    role: "service_provider",
-    status: "active",
-    assigned_branch_ids: [branchId],
-    email_encrypted: await encryptText("staff@gym.com"),
-    email_hash: staffMidHash,
-    password_or_pin_hash: midPassHash,
-    failed_attempts: 0,
-    last_login_at: null,
-    locked_until: null,
-    created_at: nowStr,
-    permissions: {
-      can_log_kiosk_attendance: true,
-      can_manage_billing: false,
-      can_view_analytics: false,
-      can_view_demographics: true,
-    },
-  };
-  const { data: midStaff, error: midErr } = await db
+  let { data: midStaff, error: midErr } = await db
     .from("service_providers")
-    .upsert(midRow, { onConflict: "email_hash" })
     .select("_id")
-    .single();
+    .eq("email_hash", staffMidHash)
+    .maybeSingle();
   if (midErr) throw new ApiError(midErr.message, 500);
-  const staffAuth = await ensureAuthUser(db, "staff@gym.com", "Staff@123", "Alex Morgan", {
+  if (!midStaff) {
+    const midPassHash = await bcrypt.hash(seedStaffPassword, 10);
+    midStaff = await insertProvider({
+      provider_code: "STF-1003",
+      name: "Alex Morgan",
+      role: "service_provider",
+      status: "active",
+      assigned_branch_ids: [branchId],
+      email_encrypted: await encryptText("staff@gym.com"),
+      email_hash: staffMidHash,
+      password_or_pin_hash: midPassHash,
+      failed_attempts: 0,
+      last_login_at: null,
+      locked_until: null,
+      created_at: nowStr,
+      permissions: {
+        can_log_kiosk_attendance: true,
+        can_manage_billing: false,
+        can_view_analytics: false,
+        can_view_demographics: true,
+      },
+    });
+  }
+  const midPermissions = {
+    can_log_kiosk_attendance: true,
+    can_manage_billing: false,
+    can_view_analytics: false,
+    can_view_demographics: true,
+  };
+  const staffAuth = await ensureAuthUser(db, "staff@gym.com", seedStaffPassword, "Alex Morgan", {
     role: "staff",
     userType: "staff",
-    permissions: midRow.permissions,
+    permissions: midPermissions,
   });
   if (staffAuth.created) authUsersCreated++;
   await upsertProfile(db, staffAuth.id, {
     role: "staff",
-    permissions: midRow.permissions,
+    permissions: midPermissions,
     member_id: null,
     provider_id: String(midStaff._id),
     branch_ids: [branchId],
   });
+  // H7: seed passwords are temporary — force a change on first login.
+  await setMustChangePassword(db, staffAuth.id, true);
 
-  // 5. Seed Default Member (member@gym.com / Member@123) + Active Membership
+  // 5. Seed Default Member (member@gym.com; password from SEED_MEMBER_PASSWORD) + Active Membership
   const memberEmailHash = await sha256Hex("member@gym.com");
   let { data: member, error: memberErr } = await db
     .from("members")
@@ -300,7 +337,7 @@ async function seedInitialData(db: Db) {
   if (memberErr) throw new ApiError(memberErr.message, 500);
   let membershipId: string;
   if (!member) {
-    const memberPasswordHash = await bcrypt.hash("Member@123", 10);
+    const memberPasswordHash = await bcrypt.hash(seedMemberPassword, 10);
     const joinedDate = new Date(now);
     joinedDate.setMonth(joinedDate.getMonth() - 8);
     const res = await db
@@ -353,7 +390,7 @@ async function seedInitialData(db: Db) {
     membershipId = existingSub ? String(existingSub._id) : crypto.randomUUID();
   }
   const memberId = String(member._id);
-  const mayaAuth = await ensureAuthUser(db, "member@gym.com", "Member@123", "Maya Thompson", {
+  const mayaAuth = await ensureAuthUser(db, "member@gym.com", seedMemberPassword, "Maya Thompson", {
     role: "member",
     userType: "member",
     permissions: {},
@@ -366,6 +403,8 @@ async function seedInitialData(db: Db) {
     provider_id: null,
     branch_ids: [branchId],
   });
+  // H7: seed passwords are temporary — force a change on first login.
+  await setMustChangePassword(db, mayaAuth.id, true);
 
   // 6. Seed Sample Attendance Logs (79 rows)
   const { count: existingLogs, error: logsErr } = await db
@@ -448,7 +487,7 @@ async function seedInitialData(db: Db) {
     if (insErr) throw new ApiError(insErr.message, 500);
   }
 
-  // 8. Seed Expiring & At-Risk Member (aarav@gym.com / Member@123)
+  // 8. Seed Expiring & At-Risk Member (aarav@gym.com; password from SEED_MEMBER_PASSWORD)
   const demoAlertHash = await sha256Hex("aarav@gym.com");
   const { data: existingAlertMember, error: alertErr } = await db
     .from("members")
@@ -458,7 +497,7 @@ async function seedInitialData(db: Db) {
   if (alertErr) throw new ApiError(alertErr.message, 500);
   let aaravId: string | null = existingAlertMember ? String(existingAlertMember._id) : null;
   if (!existingAlertMember) {
-    const pwHash = await bcrypt.hash("Member@123", 10);
+    const pwHash = await bcrypt.hash(seedMemberPassword, 10);
     const lastCheckin = new Date(now);
     lastCheckin.setDate(lastCheckin.getDate() - 18);
     const res = await db
@@ -497,7 +536,7 @@ async function seedInitialData(db: Db) {
     if (subErr) throw new ApiError(subErr.message, 500);
   }
   if (aaravId) {
-    const aaravAuth = await ensureAuthUser(db, "aarav@gym.com", "Member@123", "Aarav Verma", {
+    const aaravAuth = await ensureAuthUser(db, "aarav@gym.com", seedMemberPassword, "Aarav Verma", {
       role: "member",
       userType: "member",
       permissions: {},
@@ -510,6 +549,8 @@ async function seedInitialData(db: Db) {
       provider_id: null,
       branch_ids: [branchId],
     });
+    // H7: seed passwords are temporary — force a change on first login.
+    await setMustChangePassword(db, aaravAuth.id, true);
   }
 
   // Final counts (same numbers the Express seed test asserted).
@@ -542,6 +583,8 @@ async function seedInitialData(db: Db) {
 Deno.serve(async (req: Request) => {
   const options = handleOptions(req);
   if (options) return options;
+  let service: SupabaseClient | null = null;
+  let statusCode = 201;
   try {
     if (req.method !== "POST") {
       return jsonResponse(req, { error: "Method not allowed." }, 405);
@@ -550,13 +593,21 @@ Deno.serve(async (req: Request) => {
     if (!seedToken) {
       return jsonResponse(req, { error: "Seeding disabled: SEED_TOKEN is not set." }, 403);
     }
-    if (req.headers.get("x-seed-token") !== seedToken) {
+    // L12: constant-time comparison of the seed token (never ===).
+    const provided = req.headers.get("x-seed-token") ?? "";
+    if (!(await timingSafeEqual(provided, seedToken))) {
       return jsonResponse(req, { error: "Invalid seed token." }, 403);
     }
-    const service = getServiceClient();
+    service = getServiceClient();
     const result = await seedInitialData(service);
+    // M3: audit the seed run (success).
+    await recordAudit(service, { type: "edge_function", code: "seed", statusCode: 201, userId: null });
     return ok(req, { message: "Seed verified/completed", ...result }, 201);
   } catch (err) {
+    statusCode = err instanceof ApiError ? err.statusCode : 400;
+    if (service) {
+      await recordAudit(service, { type: "edge_function", code: "seed", statusCode, userId: null });
+    }
     return errorResponse(req, err);
   }
 });

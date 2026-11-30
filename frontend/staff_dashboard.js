@@ -62,7 +62,7 @@
       this.currentUser = null;
     }
 
-    async enforceAuth({ requiredUserType = null, redirectUrl = '/index.html' } = {}) {
+    async enforceAuth({ requiredUserType = null, redirectUrl = './index.html' } = {}) {
       try {
         const user = await window.PulseFit.currentUser();
         if (!user) {
@@ -183,6 +183,13 @@
     async init() {
       const user = await this.enforceAuth({ requiredUserType: 'staff' });
       if (!user) return;
+
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      if (await window.PulseFit.mustChangePassword()) {
+        window.location.replace('./index.html?change_password=1');
+        return;
+      }
 
       await this.loadStaffData();
       this.bindActions();
@@ -313,7 +320,7 @@
           e.preventDefault();
           await window.PulseFit.signOut().catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
           return;
         }
 
@@ -451,13 +458,33 @@
         const fd = new FormData(e.target);
 
         try {
+          // H12: qr-checkin requires the currently displayed QR token.
+          // The staff page fetches it the same way the kiosk does
+          // (anonymous qr-payload for this branch); without a token
+          // there is no check-in to attempt.
+          let qrToken = null;
+          if (branchId) {
+            const qr = await window.PulseFit.qrPayload(branchId).catch(() => null);
+            if (qr) {
+              try {
+                const parsed = typeof qr.qr_json === 'string' ? JSON.parse(qr.qr_json) : qr.qr_json;
+                qrToken = (parsed && parsed.qr_token) || qr.qr_token || null;
+              } catch (e) {
+                qrToken = qr.qr_token || null;
+              }
+            }
+          }
+          if (!qrToken) throw new Error('QR not ready — please wait');
+          // H12: {qr_token, member_code} or {qr_token, phone} — the
+          // fields qr-checkin actually reads. Never member_id (only a
+          // UUID is accepted there) and never branch_id/activity_type.
+          const rawId = String(fd.get('member_id') || '').trim();
+          const checkinBody = { qr_token: qrToken };
+          if (/^\d{10}$/.test(rawId)) checkinBody.phone = rawId;
+          else checkinBody.member_code = rawId.toUpperCase().startsWith('MEM-') ? rawId.toUpperCase() : 'MEM-' + rawId;
           const data = await this.callRest('/kiosk/checkin', {
             method: 'POST',
-            body: JSON.stringify({
-              member_id: fd.get('member_id'),
-              branch_id: branchId,
-              activity_type: fd.get('activity_type')
-            })
+            body: JSON.stringify(checkinBody)
           });
           okBox.textContent = data.already_checked_in
             ? `${data.member_name} (${data.member_code}) already checked in today.`

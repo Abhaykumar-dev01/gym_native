@@ -34,6 +34,9 @@
       this.inputMode = 'member_id'; // 'member_id' | 'phone'
       this.isMasked = false;
       this.kioskData = null;
+      // H12: the QR token currently displayed on screen. qr-checkin
+      // requires it; it is refreshed with the QR (see refreshQrCode).
+      this.currentQrToken = null;
       this.init();
     }
 
@@ -71,6 +74,16 @@
         // Anonymous (apikey only, no Authorization header).
         const data = await window.PulseFit.qrPayload(this.kioskData.branch._id);
         if (!data.qr_json || typeof QRCode === 'undefined') return;
+        // H12: keep the displayed QR's token for keypad check-ins — the
+        // qr-checkin function requires {qr_token} with every check-in.
+        // qr_json is the JSON string the member app also scans, e.g.
+        // {"qr_token": "...", ...}.
+        try {
+          const parsed = typeof data.qr_json === 'string' ? JSON.parse(data.qr_json) : data.qr_json;
+          this.currentQrToken = (parsed && parsed.qr_token) || null;
+        } catch (e) {
+          this.currentQrToken = null;
+        }
         target.innerHTML = '';
         new QRCode(target, {
           text: data.qr_json,
@@ -81,6 +94,7 @@
         section.style.display = '';
       } catch (err) {
         console.error('[Kiosk] QR refresh failed:', err);
+        this.currentQrToken = null;
         section.style.display = 'none';
       }
     }
@@ -247,7 +261,7 @@
             this.clearDigits();
             break;
           case 'kiosk-btn-staff-signin':
-            window.location.assign('/index.html');
+            window.location.assign('./index.html');
             break;
           case 'kiosk-btn-desk-tools':
             this.openDeskToolsModal();
@@ -295,6 +309,12 @@
 
       const markBtn = document.getElementById('kiosk-btn-submit');
       const origHtml = markBtn ? markBtn.innerHTML : 'Mark attendance';
+      // H12: qr-checkin requires the currently displayed QR token. If
+      // no QR is on screen yet, do not call the API at all.
+      if (!this.currentQrToken) {
+        this.showBanner('QR not ready — please wait', 'warning');
+        return;
+      }
       if (markBtn) {
         markBtn.disabled = true;
         markBtn.textContent = isPhone ? 'Verifying Phone...' : 'Verifying ID...';
@@ -302,15 +322,14 @@
 
       try {
         // Anonymous kiosk check-in ({auth: false} = apikey only, no
-        // Authorization header); the QR/member credential is the check-in.
-        const data = await window.PulseFit.qrCheckin(
-          {
-            member_id: isPhone ? this.memberDigits : `MEM-${this.memberDigits}`,
-            branch_id: this.kioskData?.branch?._id,
-            activity_type: 'Strength Floor'
-          },
-          { auth: false }
-        );
+        // Authorization header). Contract (H12): {qr_token, member_code}
+        // or {qr_token, phone} — the fields qr-checkin actually reads.
+        // Never member_id (only a UUID is accepted there, and a member
+        // code is not one) and never branch_id/activity_type.
+        const payload = { qr_token: this.currentQrToken };
+        if (isPhone) payload.phone = this.memberDigits;
+        else payload.member_code = `MEM-${this.memberDigits}`;
+        const data = await window.PulseFit.qrCheckin(payload, { auth: false });
 
         if (data.already_checked_in) {
           const timeStr = new Date(data.checkin_at).toLocaleTimeString([], {
@@ -398,7 +417,7 @@
       );
 
       document.getElementById('pf-desk-staff')?.addEventListener('click', () => {
-        window.location.assign('/index.html');
+        window.location.assign('./index.html');
       });
     }
 

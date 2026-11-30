@@ -17,11 +17,18 @@
 --     only the public live summary (branch + today's check-in names).
 --     Role/permission rules otherwise mirror the old QUERY_REGISTRY
 --     exactly (see per-function notes).
---   * Every call — success or failure — inserts exactly one row into
+--   * Every SUCCESSFUL call inserts exactly one row into
 --     public.api_audit_logs (type 'rpc', code = function name,
---     status_code 200 on success, 403 on access-denied, 500 otherwise).
---     This is the read-audit trail: the old ExecutionLogService logged
---     every query/command call the same way.
+--     status_code 200). This is the read-audit trail: the old
+--     ExecutionLogService logged every query/command call the same way.
+--     FAILED calls insert NOTHING here (H6 fix): the old claim that
+--     "every call — success or failure — inserts exactly one row" was
+--     false — an audit row written in an EXCEPTION handler is rolled
+--     back when the function re-raises, so denied/probing calls left
+--     no trace. Failures are logged OUT-OF-BAND by the frontend via
+--     the audit-log Edge Function instead. Do NOT re-add an audit
+--     insert to an EXCEPTION handler, and do NOT add dblink /
+--     pg_background to work around it.
 --   * seq comes from the Postgres sequence public.api_audit_logs_seq_seq
 --     (created below). code_seq is the per-code running count
 --     (MAX(code_seq)+1 for that code). DELIBERATE CHANGE vs the old code:
@@ -91,6 +98,23 @@ DECLARE
   v_seq bigint;
   v_code_seq integer;
 BEGIN
+  -- M2 (audit fix): throttle ANONYMOUS audit rows. q_kiosk_live is
+  -- granted to anon, so unauthenticated callers could otherwise flood
+  -- api_audit_logs at will (one row per call, user_id NULL). An
+  -- anonymous row for a given code is written at most once per
+  -- 60 seconds; further anonymous calls for that code inside the
+  -- window are silently skipped (no row, no sequence burn).
+  -- Authenticated callers are NOT throttled — their rows carry a
+  -- user_id and are attributable. The 24h nightly prune (retention
+  -- cap) is unchanged.
+  IF auth.uid() IS NULL AND EXISTS (
+    SELECT 1 FROM public.api_audit_logs
+     WHERE user_id IS NULL
+       AND code = p_code
+       AND timestamp > now() - interval '60 seconds'
+  ) THEN
+    RETURN;
+  END IF;
   v_seq := nextval('public.api_audit_logs_seq_seq');
   SELECT COALESCE(MAX(code_seq), 0) + 1 INTO v_code_seq
     FROM public.api_audit_logs WHERE code = p_code;
@@ -126,13 +150,15 @@ $$;
 
 -- Owner passes every permission check (owner = staff-type profile with
 -- all four flags true in the seed, but the role check makes this hold
--- even if a flag is ever missing).
+-- even if a flag is ever missing). Compared as TEXT (L2 fix): casting
+-- a non-boolean JSON value (e.g. "yes") to boolean raised a 500; a
+-- missing key or non-'true' value is simply false.
 CREATE OR REPLACE FUNCTION public._rpc_has_perm(p_profile public.profiles, p_key text)
 RETURNS boolean
 LANGUAGE sql IMMUTABLE SECURITY DEFINER
 SET search_path = public AS $$
   SELECT (p_profile.role = 'owner')
-      OR COALESCE((p_profile.permissions ->> p_key)::boolean, false);
+      OR COALESCE((p_profile.permissions ->> p_key) = 'true', false);
 $$;
 
 CREATE OR REPLACE FUNCTION public._rpc_require_perm(p_profile public.profiles, p_key text)
@@ -151,10 +177,62 @@ RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public AS $$
 BEGIN
-  IF NOT (p_profile.role = ANY (p_roles)) THEN
+  -- L1 fix: a NULL role used to yield NULL here, and IF NULL is false,
+  -- so no exception was raised. Fail closed on a missing role.
+  IF p_profile.role IS NULL OR NOT (p_profile.role = ANY (p_roles)) THEN
     RAISE EXCEPTION 'Access denied. Role % cannot call this query.', p_profile.role;
   END IF;
 END;
+$$;
+
+-- H5 (audit fix): branch scope for the RPC layer. These helpers read
+-- the CALLER's own profile (via auth.uid()). SECURITY DEFINER RPCs
+-- bypass RLS, so without them a staff user assigned to one branch
+-- could read every branch's members, invoices and revenue through
+-- the internal JSON builders below.
+--   * _rpc_caller_branch_ids() returns NULL for the owner (all
+--     branches) and the caller's branch_ids array otherwise;
+--     anonymous callers and callers with no profile get '{}' (no
+--     branches). Callers use it as
+--       (v_branch_ids IS NULL OR <branch> = ANY (v_branch_ids))
+--     and, for members (which have no branch column), as an EXISTS
+--     over memberships.home_branch_id.
+--   * _rpc_caller_has_perm(p_key) mirrors _rpc_has_perm for the
+--     caller (owner passes everything; no profile -> false). Used by
+--     the internal builders for the M1 demographics gate.
+CREATE OR REPLACE FUNCTION public._rpc_caller_branch_ids()
+RETURNS uuid[]
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = public AS $$
+DECLARE
+  v_profile public.profiles;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN '{}'::uuid[];
+  END IF;
+  SELECT * INTO v_profile FROM public.profiles WHERE id = auth.uid();
+  IF NOT FOUND THEN
+    RETURN '{}'::uuid[];
+  END IF;
+  IF v_profile.role = 'owner' THEN
+    RETURN NULL;
+  END IF;
+  RETURN COALESCE(ARRAY(
+    SELECT (b)::uuid
+      FROM jsonb_array_elements_text(COALESCE(v_profile.branch_ids, '[]'::jsonb)) AS b
+  ), '{}'::uuid[]);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._rpc_caller_has_perm(p_key text)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles p
+    WHERE p.id = auth.uid()
+      AND (p.role = 'owner' OR (p.permissions ->> p_key) = 'true')
+  );
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -193,6 +271,7 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_q_start timestamptz := public._ist_quarter_start(p_now);
   v_prev_q_start timestamptz := v_q_start - interval '3 months';
   v_churned_this integer;
@@ -201,9 +280,11 @@ DECLARE
   v_prev_rate numeric;
 BEGIN
   SELECT COUNT(*)::int INTO v_churned_this FROM public.memberships
-    WHERE status = 'expired' AND expiry_date >= v_q_start AND expiry_date <= p_now;
+    WHERE status = 'expired' AND expiry_date >= v_q_start AND expiry_date <= p_now
+      AND (v_branch_ids IS NULL OR home_branch_id = ANY (v_branch_ids));
   SELECT COUNT(*)::int INTO v_churned_prev FROM public.memberships
-    WHERE status = 'expired' AND expiry_date >= v_prev_q_start AND expiry_date < v_q_start;
+    WHERE status = 'expired' AND expiry_date >= v_prev_q_start AND expiry_date < v_q_start
+      AND (v_branch_ids IS NULL OR home_branch_id = ANY (v_branch_ids));
 
   v_rate := CASE WHEN (p_active_members + v_churned_this) > 0
     THEN ROUND((1 - v_churned_this::numeric / (p_active_members + v_churned_this)) * 100, 1)
@@ -227,15 +308,32 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_cutoff timestamptz := now() - make_interval(days => p_days);
   v_rows jsonb;
 BEGIN
+  -- M1 (audit fix): at-risk member identities (full_name, member_code,
+  -- phone_last4) are demographics data. A caller with
+  -- can_view_analytics but WITHOUT can_view_demographics gets the
+  -- shape with an empty list, not every silent member's identity.
+  IF NOT public._rpc_caller_has_perm('can_view_demographics') THEN
+    RETURN jsonb_build_object(
+      'threshold_days', p_days,
+      'count', 0,
+      'at_risk_members', '[]'::jsonb
+    );
+  END IF;
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_rows
     FROM (
       SELECT _id, full_name, member_code, phone_last4, last_checkin_at
         FROM public.members
        WHERE status = 'active'
          AND (last_checkin_at IS NULL OR last_checkin_at < v_cutoff)
+         AND (v_branch_ids IS NULL OR EXISTS (
+           SELECT 1 FROM public.memberships m
+            WHERE m.member_id = members._id
+              AND m.home_branch_id = ANY (v_branch_ids)
+         ))
     ) r;
   RETURN jsonb_build_object(
     'threshold_days', p_days,
@@ -252,10 +350,20 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_now timestamptz := now();
   v_limit timestamptz := now() + make_interval(days => p_days);
   v_rows jsonb;
 BEGIN
+  -- M1 (audit fix): expiring member identities are demographics data —
+  -- same gate as _retention_alerts_json (empty list, same shape).
+  IF NOT public._rpc_caller_has_perm('can_view_demographics') THEN
+    RETURN jsonb_build_object(
+      'window_days', p_days,
+      'count', 0,
+      'expiring_memberships', '[]'::jsonb
+    );
+  END IF;
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_rows
     FROM (
       SELECT msub._id, msub.expiry_date, msub.auto_renew,
@@ -272,6 +380,7 @@ BEGIN
        WHERE msub.status = 'active'
          AND msub.expiry_date >= v_now
          AND msub.expiry_date <= v_limit
+         AND (v_branch_ids IS NULL OR msub.home_branch_id = ANY (v_branch_ids))
     ) r;
   RETURN jsonb_build_object(
     'window_days', p_days,
@@ -290,6 +399,7 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_rows jsonb;
 BEGIN
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_rows
@@ -303,6 +413,17 @@ BEGIN
         LEFT JOIN public.members m ON m._id = i.member_id
        WHERE (p_member_id IS NULL OR i.member_id = p_member_id)
          AND (p_status IS NULL OR i.status = p_status)
+         -- H5: branch scope applies only to the staff path
+         -- (p_member_id IS NULL). The member path (p_member_id set) is
+         -- already scoped by the caller RPC to profiles.member_id, so
+         -- a member's own invoices are never filtered by branch.
+         AND (p_member_id IS NOT NULL
+              OR v_branch_ids IS NULL
+              OR EXISTS (
+                SELECT 1 FROM public.memberships mm
+                 WHERE mm._id = i.membership_id
+                   AND mm.home_branch_id = ANY (v_branch_ids)
+              ))
        ORDER BY i.issued_at DESC NULLS LAST
        LIMIT p_limit
     ) r;
@@ -316,6 +437,7 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_now timestamptz := now();
   v_today timestamptz := public._ist_day_start(v_now);
   v_last_wd_start timestamptz := v_today - interval '7 days';
@@ -331,17 +453,38 @@ DECLARE
   v_weekday text;
   v_rows jsonb;
 BEGIN
+  -- H5: every count and every directory row is branch-scoped for
+  -- non-owner staff (members have no branch column, so scope is via
+  -- their memberships' home_branch_id; usage logs carry branch_id
+  -- directly). Owner (v_branch_ids NULL) sees all branches.
   SELECT COUNT(*)::int INTO v_today_count FROM public.gym_usage_logs
-    WHERE checkin_at >= v_today;
+    WHERE checkin_at >= v_today
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
   SELECT COUNT(*)::int INTO v_last_count FROM public.gym_usage_logs
-    WHERE checkin_at >= v_last_wd_start AND checkin_at < v_last_wd_end;
+    WHERE checkin_at >= v_last_wd_start AND checkin_at < v_last_wd_end
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
   SELECT COUNT(*)::int INTO v_new_month FROM public.members
-    WHERE joined_at >= v_month_start;
+    WHERE joined_at >= v_month_start
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m.member_id = members._id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COUNT(*)::int INTO v_onboarded FROM public.members
-    WHERE joined_at >= v_month_start AND last_checkin_at > joined_at;
+    WHERE joined_at >= v_month_start AND last_checkin_at > joined_at
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m.member_id = members._id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COUNT(*)::int INTO v_at_risk FROM public.members
     WHERE status = 'active'
-      AND (last_checkin_at IS NULL OR last_checkin_at < v_cutoff);
+      AND (last_checkin_at IS NULL OR last_checkin_at < v_cutoff)
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m.member_id = members._id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
 
   v_delta := CASE WHEN v_last_count > 0
     THEN ROUND((v_today_count - v_last_count)::numeric / v_last_count * 100)::int
@@ -362,6 +505,11 @@ BEGIN
            ORDER BY expiry_date DESC NULLS LAST LIMIT 1
         ) sub ON true
         LEFT JOIN public.membership_plans p ON p._id = sub.plan_id
+       WHERE (v_branch_ids IS NULL OR EXISTS (
+         SELECT 1 FROM public.memberships mm
+          WHERE mm.member_id = m._id
+            AND mm.home_branch_id = ANY (v_branch_ids)
+       ))
        ORDER BY m.last_checkin_at DESC NULLS LAST
        LIMIT p_limit
     ) r;
@@ -387,28 +535,49 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_events jsonb;
   v_offers jsonb;
   v_notices jsonb;
   v_charts jsonb;
 BEGIN
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_events
-    FROM (SELECT * FROM public.events ORDER BY event_date ASC NULLS FIRST LIMIT 10) r;
+    FROM (SELECT * FROM public.events
+           WHERE (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids))
+           ORDER BY event_date ASC NULLS FIRST LIMIT 10) r;
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_offers
-    FROM (SELECT * FROM public.offers_promotions ORDER BY created_at DESC NULLS LAST LIMIT 10) r;
+    FROM (SELECT * FROM public.offers_promotions
+           WHERE (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids))
+           ORDER BY created_at DESC NULLS LAST LIMIT 10) r;
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_notices
-    FROM (SELECT * FROM public.maintenance_notices ORDER BY published_at DESC NULLS LAST LIMIT 10) r;
-  SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_charts
-    FROM (
-      SELECT d._id, d.title, d.goal, d.daily_calories, d.meals, d.status,
-             d.assigned_at,
-             CASE WHEN m.full_name IS NOT NULL
-               THEN jsonb_build_object('_id', m._id, 'full_name', m.full_name, 'member_code', m.member_code)
-               ELSE NULL END AS member
-        FROM public.diet_charts d
-        LEFT JOIN public.members m ON m._id = d.member_id
-       ORDER BY d.assigned_at DESC NULLS LAST LIMIT 20
-    ) r;
+    FROM (SELECT * FROM public.maintenance_notices
+           WHERE (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids))
+           ORDER BY published_at DESC NULLS LAST LIMIT 10) r;
+  -- M1 (audit fix): diet charts name members, so the diet-chart
+  -- section is gated on can_view_demographics as well as
+  -- can_view_analytics (the caller RPCs only require analytics).
+  -- Without demographics the section is an empty list; events,
+  -- offers and notices are public club content and are unaffected.
+  IF public._rpc_caller_has_perm('can_view_demographics') THEN
+    SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_charts
+      FROM (
+        SELECT d._id, d.title, d.goal, d.daily_calories, d.meals, d.status,
+               d.assigned_at,
+               CASE WHEN m.full_name IS NOT NULL
+                 THEN jsonb_build_object('_id', m._id, 'full_name', m.full_name, 'member_code', m.member_code)
+                 ELSE NULL END AS member
+          FROM public.diet_charts d
+          LEFT JOIN public.members m ON m._id = d.member_id
+         WHERE (v_branch_ids IS NULL OR EXISTS (
+           SELECT 1 FROM public.memberships mm
+            WHERE mm.member_id = d.member_id
+              AND mm.home_branch_id = ANY (v_branch_ids)
+         ))
+         ORDER BY d.assigned_at DESC NULLS LAST LIMIT 20
+      ) r;
+  ELSE
+    v_charts := '[]'::jsonb;
+  END IF;
   RETURN jsonb_build_object(
     'events', v_events, 'offers', v_offers,
     'notices', v_notices, 'dietCharts', v_charts
@@ -426,6 +595,7 @@ RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_now timestamptz := now();
   v_today timestamptz := public._ist_day_start(v_now);
   v_7d_ago timestamptz := v_now - interval '7 days';
@@ -462,20 +632,54 @@ BEGIN
     FROM (SELECT p_provider_id AS _id) x
     LEFT JOIN public.service_providers sp ON sp._id = x._id;
 
-  SELECT COUNT(*)::int INTO v_active FROM public.members WHERE status = 'active';
+  -- H5: every aggregate below is branch-scoped for non-owner staff
+  -- (members via their memberships' home_branch_id, invoices via
+  -- their membership, usage logs via branch_id). Owner
+  -- (v_branch_ids NULL) sees all branches. _quarterly_retention_json
+  -- applies the same scope to its churned counts internally.
+  SELECT COUNT(*)::int INTO v_active FROM public.members WHERE status = 'active'
+    AND (v_branch_ids IS NULL OR EXISTS (
+      SELECT 1 FROM public.memberships m
+       WHERE m.member_id = members._id
+         AND m.home_branch_id = ANY (v_branch_ids)
+    ));
   SELECT COUNT(*)::int INTO v_joined_month FROM public.members
-    WHERE status = 'active' AND joined_at >= v_cur_month;
+    WHERE status = 'active' AND joined_at >= v_cur_month
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m.member_id = members._id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COUNT(*)::int INTO v_joined_prev FROM public.members
-    WHERE status = 'active' AND joined_at >= v_prev_month AND joined_at < v_cur_month;
+    WHERE status = 'active' AND joined_at >= v_prev_month AND joined_at < v_cur_month
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m.member_id = members._id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_branches
-    FROM (SELECT * FROM public.gym_branches) r;
+    FROM (SELECT * FROM public.gym_branches
+           WHERE (v_branch_ids IS NULL OR _id = ANY (v_branch_ids))) r;
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_recent
     FROM (SELECT * FROM public.invoices WHERE status = 'paid'
+           AND (v_branch_ids IS NULL OR EXISTS (
+             SELECT 1 FROM public.memberships m
+              WHERE m._id = invoices.membership_id
+                AND m.home_branch_id = ANY (v_branch_ids)
+           ))
            ORDER BY paid_at DESC NULLS LAST LIMIT 5) r;
-  SELECT COUNT(*)::int INTO v_visits_today FROM public.gym_usage_logs WHERE checkin_at >= v_today;
-  SELECT COUNT(*)::int INTO v_visits_7d FROM public.gym_usage_logs WHERE checkin_at >= v_7d_ago;
-  SELECT COUNT(*)::int INTO v_visits_3m FROM public.gym_usage_logs WHERE checkin_at >= v_3m_start;
-  SELECT COUNT(*)::int INTO v_visits_6m FROM public.gym_usage_logs WHERE checkin_at >= v_6m_start;
+  SELECT COUNT(*)::int INTO v_visits_today FROM public.gym_usage_logs
+    WHERE checkin_at >= v_today
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_visits_7d FROM public.gym_usage_logs
+    WHERE checkin_at >= v_7d_ago
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_visits_3m FROM public.gym_usage_logs
+    WHERE checkin_at >= v_3m_start
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_visits_6m FROM public.gym_usage_logs
+    WHERE checkin_at >= v_6m_start
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
 
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_series
     FROM (
@@ -484,16 +688,36 @@ BEGIN
              SUM(total_amount) AS revenue
         FROM public.invoices
        WHERE status = 'paid' AND paid_at >= v_12m_start
+         AND (v_branch_ids IS NULL OR EXISTS (
+           SELECT 1 FROM public.memberships m
+            WHERE m._id = invoices.membership_id
+              AND m.home_branch_id = ANY (v_branch_ids)
+         ))
        GROUP BY EXTRACT(YEAR FROM paid_at), EXTRACT(MONTH FROM paid_at)
        ORDER BY year, month
     ) r;
 
   SELECT COALESCE(SUM(total_amount), 0) INTO v_month_rev FROM public.invoices
-    WHERE status = 'paid' AND paid_at >= v_cur_month;
+    WHERE status = 'paid' AND paid_at >= v_cur_month
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m._id = invoices.membership_id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COALESCE(SUM(total_amount), 0) INTO v_prev_rev FROM public.invoices
-    WHERE status = 'paid' AND paid_at >= v_prev_month AND paid_at < v_cur_month;
+    WHERE status = 'paid' AND paid_at >= v_prev_month AND paid_at < v_cur_month
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m._id = invoices.membership_id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
   SELECT COALESCE(SUM(total_amount), 0) INTO v_last_year_rev FROM public.invoices
-    WHERE status = 'paid' AND paid_at >= v_last_year_start AND paid_at < v_last_year_end;
+    WHERE status = 'paid' AND paid_at >= v_last_year_start AND paid_at < v_last_year_end
+      AND (v_branch_ids IS NULL OR EXISTS (
+        SELECT 1 FROM public.memberships m
+         WHERE m._id = invoices.membership_id
+           AND m.home_branch_id = ANY (v_branch_ids)
+      ));
 
   v_retention := public._quarterly_retention_json(v_active, v_now);
 
@@ -537,8 +761,12 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 5. Public RPCs — staff / owner reads
 -- Each follows the same shape: profile check -> permission check ->
--- internal builder -> audit (200) -> return; any failure audits with
--- 403 (access denied) or 500 and re-raises.
+-- internal builder -> audit (200) -> return; any failure re-raises
+-- with NO audit row (H6: an in-transaction audit insert is rolled
+-- back on error — failures are logged out-of-band by the frontend
+-- via the audit-log Edge Function). Branch scoping for non-owner
+-- staff lives in the internal builders (H5) via
+-- _rpc_caller_branch_ids().
 -- ---------------------------------------------------------------------------
 
 -- Q_OWNER_DASHBOARD — staff, can_view_analytics.
@@ -556,8 +784,11 @@ BEGIN
   PERFORM public._audit_rpc('q_owner_dashboard', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_owner_dashboard',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -567,12 +798,19 @@ $$;
 -- all-plans need can_manage_billing (else [] / active plans);
 -- member directory needs can_view_demographics (else the empty
 -- {kpis:{}, members:[]} fallback). Expiry/retention windows are 14 days.
+-- M1: expiryAlerts, retentionAlerts and the diet-chart section of
+-- operations are additionally gated on can_view_demographics inside
+-- their builders (analytics-only callers get empty lists, same
+-- shape). H5: dashboard, directory, invoices, alerts and operations
+-- are branch-scoped for non-owner staff inside their builders; the
+-- branches list below is scoped here.
 CREATE OR REPLACE FUNCTION public.q_owner_console_init()
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
   v_profile public.profiles;
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_result jsonb;
   v_invoices jsonb;
   v_plans jsonb;
@@ -601,7 +839,8 @@ BEGIN
     'expiryAlerts', public._expiring_json(14),
     'retentionAlerts', public._retention_alerts_json(14),
     'branches', (SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb)
-                   FROM (SELECT * FROM public.gym_branches) r),
+                   FROM (SELECT * FROM public.gym_branches
+                          WHERE (v_branch_ids IS NULL OR _id = ANY (v_branch_ids))) r),
     'recentInvoices', v_invoices,
     'plans', v_plans,
     'memberDirectory', v_directory,
@@ -610,14 +849,18 @@ BEGIN
   PERFORM public._audit_rpc('q_owner_console_init', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_owner_console_init',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
 
--- Q_RETENTION_ALERTS — staff, can_view_analytics. days clamped 1–365,
--- default 14 (NULL/invalid -> 14).
+-- Q_RETENTION_ALERTS — staff, can_view_analytics AND
+-- can_view_demographics (M1: the alerts name members). days clamped
+-- 1–365, default 14 (NULL/invalid -> 14).
 CREATE OR REPLACE FUNCTION public.q_retention_alerts(p_days integer DEFAULT NULL)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
@@ -629,17 +872,22 @@ DECLARE
 BEGIN
   v_profile := public._rpc_profile();
   PERFORM public._rpc_require_perm(v_profile, 'can_view_analytics');
+  PERFORM public._rpc_require_perm(v_profile, 'can_view_demographics');
   v_result := public._retention_alerts_json(v_days);
   PERFORM public._audit_rpc('q_retention_alerts', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_retention_alerts',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
 
--- Q_EXPIRING_MEMBERSHIPS — staff, can_view_analytics. days clamped
+-- Q_EXPIRING_MEMBERSHIPS — staff, can_view_analytics AND
+-- can_view_demographics (M1: the alerts name members). days clamped
 -- 1–90, default 7. (Registry rule; the old REST /api/alerts/expiry
 -- route had no permission check — deliberate change #4.)
 CREATE OR REPLACE FUNCTION public.q_expiring_memberships(p_days integer DEFAULT NULL)
@@ -653,12 +901,16 @@ DECLARE
 BEGIN
   v_profile := public._rpc_profile();
   PERFORM public._rpc_require_perm(v_profile, 'can_view_analytics');
+  PERFORM public._rpc_require_perm(v_profile, 'can_view_demographics');
   v_result := public._expiring_json(v_days);
   PERFORM public._audit_rpc('q_expiring_memberships', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_expiring_memberships',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -681,8 +933,11 @@ BEGIN
   PERFORM public._audit_rpc('q_recent_invoices', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_recent_invoices',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -705,8 +960,11 @@ BEGIN
   PERFORM public._audit_rpc('q_all_plans', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_all_plans',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -720,6 +978,7 @@ LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public AS $$
 DECLARE
   v_profile public.profiles;
+  v_branch_ids uuid[] := public._rpc_caller_branch_ids();
   v_limit integer := GREATEST(1, LEAST(COALESCE(p_limit, 50), 200));
   v_result jsonb;
 BEGIN
@@ -730,14 +989,26 @@ BEGIN
       SELECT _id, member_code, full_name, email_hash, phone_hash,
              phone_last4, status, joined_at, last_checkin_at, fitness_profile
         FROM public.members
+       -- H5: non-owner staff see only members with a membership at one
+       -- of their branches (members have no branch column). A member
+       -- with no membership is invisible to non-owner staff — same
+       -- rule as the RLS members_select_staff_branch policy.
+       WHERE (v_branch_ids IS NULL OR EXISTS (
+         SELECT 1 FROM public.memberships m
+          WHERE m.member_id = members._id
+            AND m.home_branch_id = ANY (v_branch_ids)
+       ))
        ORDER BY joined_at DESC NULLS LAST
        LIMIT v_limit
     ) r;
   PERFORM public._audit_rpc('q_all_members', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_all_members',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -759,8 +1030,11 @@ BEGIN
   PERFORM public._audit_rpc('q_member_directory', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_member_directory',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -838,7 +1112,8 @@ BEGIN
     SELECT * INTO v_branch FROM public.gym_branches WHERE _id = v_membership.home_branch_id;
   END IF;
   IF v_branch._id IS NULL THEN
-    SELECT * INTO v_branch FROM public.gym_branches LIMIT 1;
+    -- L3 fix: deterministic fallback (was LIMIT 1 with no ORDER BY).
+    SELECT * INTO v_branch FROM public.gym_branches ORDER BY branch_code LIMIT 1;
   END IF;
 
   SELECT COUNT(*)::int INTO v_this_month FROM public.gym_usage_logs
@@ -966,8 +1241,11 @@ BEGIN
   PERFORM public._audit_rpc('q_member_portal', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_member_portal',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -983,7 +1261,7 @@ SET search_path = public AS $$
 DECLARE
   v_profile public.profiles;
   v_member_id uuid;
-  v_target text := CASE WHEN p_year_month ~ '^\d{4}-\d{2}$' THEN p_year_month
+  v_target text := CASE WHEN p_year_month ~ '^\d{4}-(0[1-9]|1[0-2])$' THEN p_year_month
     ELSE to_char(now() AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') END;
   v_cal jsonb;
   v_result jsonb;
@@ -1007,8 +1285,11 @@ BEGIN
   PERFORM public._audit_rpc('q_member_calendar', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_member_calendar',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -1032,8 +1313,11 @@ BEGIN
   PERFORM public._audit_rpc('q_member_invoices', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_member_invoices',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -1059,8 +1343,11 @@ BEGIN
   PERFORM public._audit_rpc('q_active_plans', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_active_plans',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -1080,8 +1367,11 @@ BEGIN
   PERFORM public._audit_rpc('q_all_branches', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_all_branches',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -1099,6 +1389,12 @@ $$;
 -- null), today_count. Field names are the old ones (_id, checkin_at,
 -- member_code, ...) — the kiosk page reads them. The audit row
 -- is still written (user_id NULL for anonymous calls).
+-- H4 (audit fix): the check-in list is filtered to the requested
+-- branch (l.branch_id = v_branch._id). When p_branch_id names no
+-- branch, v_branch is NULL, the comparison is NULL, and the list is
+-- empty — an unknown branch id no longer returns every branch's
+-- check-ins. full_name stays in the output: the kiosk lobby board
+-- needs it, and the fix is the branch scoping.
 CREATE OR REPLACE FUNCTION public.q_kiosk_live(p_branch_id uuid DEFAULT NULL)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
@@ -1124,6 +1420,7 @@ BEGIN
         FROM public.gym_usage_logs l
         LEFT JOIN public.members m ON m._id = l.member_id
        WHERE l.checkin_at >= v_today
+         AND l.branch_id = v_branch._id
        ORDER BY l.checkin_at DESC NULLS LAST
        LIMIT 25
     ) r;
@@ -1137,8 +1434,11 @@ BEGIN
   PERFORM public._audit_rpc('q_kiosk_live', 200);
   RETURN v_result;
 EXCEPTION WHEN OTHERS THEN
-  PERFORM public._audit_rpc('q_kiosk_live',
-    CASE WHEN SQLERRM LIKE 'Access denied%' THEN 403 ELSE 500 END);
+  -- H6: no audit insert here -- an in-transaction audit row is
+  -- rolled back when the function re-raises, so it never
+  -- survived. Failures are logged out-of-band by the frontend
+  -- via the audit-log Edge Function; only success (200) rows are
+  -- written, in _audit_rpc.
   RAISE;
 END;
 $$;
@@ -1153,6 +1453,8 @@ REVOKE ALL ON FUNCTION public._rpc_profile() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._rpc_has_perm(public.profiles, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._rpc_require_perm(public.profiles, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._rpc_require_role(public.profiles, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._rpc_caller_branch_ids() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public._rpc_caller_has_perm(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ist_day_start(timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ist_month_start(timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public._ist_quarter_start(timestamptz) FROM PUBLIC;

@@ -13,12 +13,22 @@
 // Rate limiting (replaces express-rate-limit, which was in-memory per
 // process and therefore lost on every restart / across Edge Function
 // instances):
-//   * DB-backed: one row per login attempt in `login_attempts`
-//     (see _shared/rate_limit_table.sql — apply it as a migration).
-//   * 5 attempts / 15 minutes / IP; the 6th attempt is rejected with 429
-//     and 'Too many login attempts. Please try again in 15 minutes.'
-//     (same message as the Express limiter).
-//   * A successful login clears the IP's rows.
+//   * DB-backed: one row per FAILED attempt in `login_attempts`
+//     (see supabase/migrations/005_login_attempts.sql — columns ip,
+//     email, purpose, attempted_at; RLS enabled with no policies, so
+//     only the service_role Edge Functions can read/write it).
+//     Rows carry a `purpose` ('login' | 'qr-checkin' | 'guest-checkin'),
+//     so each anonymous flow has its own 5/15-min/IP bucket.
+//   * 5 failed attempts / 15 minutes / IP; the 6th attempt is rejected
+//     with 429 and 'Too many login attempts. Please try again in 15 minutes.'
+//     (same message as the Express limiter). retryAfterMs is the time
+//     until the OLDEST attempt in the window ages out, not a full 15 min.
+//   * A successful login clears ONLY that identity's (ip, email) rows —
+//     never the whole IP's history.
+//   * The helpers are wired up by the login Edge Function (C1 fix); the
+//     anonymous qr-checkin and guest-checkin paths reuse them with their
+//     own purpose. Only failures are recorded, so legitimate bursts of
+//     successful check-ins from one IP are never throttled.
 //
 // Account lockout (same semantics as Express AuthService.login):
 //   * 5 failed attempts -> locked 15 minutes. The lockout write is
@@ -49,6 +59,8 @@ export interface CallerProfile {
   /** service_providers._id when role is owner/staff/kiosk, else null. */
   provider_id: string | null;
   branch_ids: string[];
+  /** True when the user must change their (temporary) password on next login (H7). */
+  must_change_password?: boolean;
 }
 
 /** Resolve the caller from the Authorization header. 401 when missing/invalid. */
@@ -58,11 +70,18 @@ export async function getCallerProfile(req: Request): Promise<CallerProfile> {
   if (error || !data.user) {
     throw new ApiError("Access denied. Missing or invalid token.", 401);
   }
-  const service = getServiceClient();
+  return await getProfileByAuthUserId(getServiceClient(), data.user.id);
+}
+
+/** Resolve a profiles row by Auth user id. 403 when no gym profile exists. */
+export async function getProfileByAuthUserId(
+  service: SupabaseClient,
+  authUserId: string,
+): Promise<CallerProfile> {
   const { data: profile, error: profileError } = await service
     .from("profiles")
-    .select("id, role, permissions, member_id, provider_id, branch_ids")
-    .eq("id", data.user.id)
+    .select("id, role, permissions, member_id, provider_id, branch_ids, must_change_password")
+    .eq("id", authUserId)
     .maybeSingle();
   if (profileError) throw new ApiError(profileError.message, 500);
   if (!profile) {
@@ -77,6 +96,7 @@ export async function getCallerProfile(req: Request): Promise<CallerProfile> {
     member_id: (profile.member_id as string | null) ?? null,
     provider_id: (profile.provider_id as string | null) ?? null,
     branch_ids: (profile.branch_ids ?? []) as string[],
+    must_change_password: (profile.must_change_password as boolean | undefined) ?? false,
   };
 }
 
@@ -119,29 +139,58 @@ export function callerEntityId(profile: CallerProfile): string {
 }
 
 // ---------------------------------------------------------------------------
-// Login rate limiting (DB-backed, 5 attempts / 15 min / IP)
+// Rate limiting (DB-backed, 5 attempts / 15 min / IP)
 // ---------------------------------------------------------------------------
 
 export const LOGIN_RATE_LIMIT_MAX = 5;
 export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
+/** Rate-limit purposes stored in login_attempts.purpose (one bucket per flow). */
+export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin";
+
+/**
+ * Client IP, least-spoofable first: cf-connecting-ip / x-real-ip are set
+ * by the edge proxy, so they win when present. x-forwarded-for is only
+ * trusted for its LAST hop (added by the closest proxy); the first hop is
+ * client-controlled and must never be used.
+ */
 export function getClientIp(req: Request): string {
+  const cf = req.headers.get("cf-connecting-ip");
+  if (cf && cf.trim()) return cf.trim();
+  const real = req.headers.get("x-real-ip");
+  if (real && real.trim()) return real.trim();
   const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0].trim();
-  return (
-    req.headers.get("cf-connecting-ip") ??
-    req.headers.get("x-real-ip") ??
-    "unknown"
-  );
+  if (forwarded) {
+    const hops = forwarded.split(",").map((h) => h.trim()).filter(Boolean);
+    if (hops.length > 0) return hops[hops.length - 1];
+  }
+  return "unknown";
+}
+
+/**
+ * Pure helper: milliseconds until the OLDEST attempt still inside the
+ * window ages out (window start + 15 min − now). A caller who just hit
+ * the limit waits only for that oldest row to expire, not a full 15 min.
+ */
+export function computeRetryAfterMs(
+  oldestAttemptAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): number {
+  if (!oldestAttemptAt) return 0;
+  const remaining = new Date(oldestAttemptAt).getTime() + LOGIN_RATE_LIMIT_WINDOW_MS - nowMs;
+  return remaining > 0 ? remaining : 0;
 }
 
 /**
  * Returns { allowed: true } or { allowed: false, retryAfterMs }.
- * Old rows are pruned opportunistically (fire-and-forget).
+ * Old rows are pruned opportunistically (fire-and-forget). Only FAILED
+ * attempts are ever recorded (callers record on failure only), so a
+ * legitimate burst of successful check-ins from one IP is never throttled.
  */
-export async function checkLoginRateLimit(
+export async function checkRateLimit(
   service: SupabaseClient,
   ip: string,
+  purpose: RateLimitPurpose = "login",
 ): Promise<{ allowed: boolean; retryAfterMs: number }> {
   const windowStart = new Date(Date.now() - LOGIN_RATE_LIMIT_WINDOW_MS).toISOString();
   // Best-effort prune of rows outside the window.
@@ -149,43 +198,95 @@ export async function checkLoginRateLimit(
     () => {},
     () => {},
   );
-  const { count, error } = await service
+  const { data, error } = await service
     .from("login_attempts")
-    .select("*", { count: "exact", head: true })
+    .select("attempted_at")
     .eq("ip", ip)
-    .gte("attempted_at", windowStart);
+    .eq("purpose", purpose)
+    .gte("attempted_at", windowStart)
+    .order("attempted_at", { ascending: true });
   if (error) throw new ApiError(error.message, 500);
-  if ((count ?? 0) >= LOGIN_RATE_LIMIT_MAX) {
-    return { allowed: false, retryAfterMs: LOGIN_RATE_LIMIT_WINDOW_MS };
+  const rows = data ?? [];
+  if (rows.length >= LOGIN_RATE_LIMIT_MAX) {
+    const oldest = (rows[0] as { attempted_at?: string } | null)?.attempted_at ?? null;
+    return { allowed: false, retryAfterMs: computeRetryAfterMs(oldest) };
   }
   return { allowed: true, retryAfterMs: 0 };
 }
 
-/** Record one login attempt for the IP. A success clears the IP's history. */
-export async function recordLoginAttempt(
+/** Record one FAILED attempt for (ip, purpose). Never throws for a missing table row. */
+export async function recordRateLimitAttempt(
   service: SupabaseClient,
   ip: string,
-  success: boolean,
+  purpose: RateLimitPurpose,
+  email?: string | null,
 ): Promise<void> {
-  if (success) {
-    await service.from("login_attempts").delete().eq("ip", ip).then(
-      () => {},
-      () => {},
-    );
-    return;
-  }
   const { error } = await service.from("login_attempts").insert({
     ip,
+    email: email ?? null,
+    purpose,
     attempted_at: new Date().toISOString(),
-    success: false,
   });
   if (error) throw new ApiError(error.message, 500);
 }
 
+/**
+ * Clear the rate-limit rows for ONE identity only: the (ip, email,
+ * purpose) rows. A successful login must never wipe the whole IP's
+ * history (other users behind the same NAT keep their own counters).
+ */
+export async function clearRateLimitAttempts(
+  service: SupabaseClient,
+  ip: string,
+  purpose: RateLimitPurpose,
+  email: string,
+): Promise<void> {
+  await service
+    .from("login_attempts")
+    .delete()
+    .eq("ip", ip)
+    .eq("purpose", purpose)
+    .eq("email", email)
+    .then(
+      () => {},
+      () => {},
+    );
+}
+
+/** Login-purpose wrapper for checkRateLimit. */
+export async function checkLoginRateLimit(
+  service: SupabaseClient,
+  ip: string,
+): Promise<{ allowed: boolean; retryAfterMs: number }> {
+  return await checkRateLimit(service, ip, "login");
+}
+
+/**
+ * Login-purpose attempt recorder (kept for callers written against the
+ * old helper). A success clears ONLY this identity's rows (see
+ * clearRateLimitAttempts); a failure inserts one row for (ip, email).
+ */
+export async function recordLoginAttempt(
+  service: SupabaseClient,
+  ip: string,
+  success: boolean,
+  email?: string | null,
+): Promise<void> {
+  if (success) {
+    if (email) await clearRateLimitAttempts(service, ip, "login", email);
+    return;
+  }
+  await recordRateLimitAttempt(service, ip, "login", email);
+}
+
 /** Throw the Express 429 message when the IP is over the limit. */
-export function assertLoginRateLimit(result: { allowed: boolean }): void {
+export function assertLoginRateLimit(result: { allowed: boolean; retryAfterMs?: number }): void {
   if (!result.allowed) {
-    throw new ApiError("Too many login attempts. Please try again in 15 minutes.", 429);
+    throw new ApiError(
+      "Too many login attempts. Please try again in 15 minutes.",
+      429,
+      { retry_after_ms: result.retryAfterMs ?? LOGIN_RATE_LIMIT_WINDOW_MS },
+    );
   }
 }
 
@@ -284,4 +385,38 @@ export async function resetProviderLockout(
 /** bcrypt compare (timing-safe dummy compare kept for unknown emails is the caller's job). */
 export async function verifyPassword(plain: string, hash: string): Promise<boolean> {
   return await bcrypt.compare(plain, hash);
+}
+
+// ---------------------------------------------------------------------------
+// Forced password change (H7)
+// ---------------------------------------------------------------------------
+
+/**
+ * Best-effort set/clear of profiles.must_change_password. NEVER throws:
+ * the column is added by migration 002 (H7 fix); on a database where it
+ * has not been applied yet the update fails and is only logged, so seed /
+ * registration keep working. Callers must not depend on the return value.
+ */
+export async function setMustChangePassword(
+  service: SupabaseClient,
+  authUserId: string,
+  value: boolean,
+): Promise<void> {
+  try {
+    const { error } = await service
+      .from("profiles")
+      .update({ must_change_password: value })
+      .eq("id", authUserId);
+    if (error) {
+      console.error(
+        "[AUTH] must_change_password update failed (column may not exist yet):",
+        error.message,
+      );
+    }
+  } catch (e) {
+    console.error(
+      "[AUTH] must_change_password update failed (column may not exist yet):",
+      e instanceof Error ? e.message : e,
+    );
+  }
 }
