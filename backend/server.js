@@ -2650,13 +2650,20 @@ class AnalyticsCronService {
       { upsert: true }
     );
 
+    // 4. Prune audit logs older than 24 hours (keep only the last day)
+    const auditCutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const prunedAuditRes = await db.collection('api_audit_logs').deleteMany({
+      timestamp: { $lt: auditCutoff }
+    });
+
     console.log(
-      `[CRON] Nightly analytics updated. Expired memberships: ${expiredSubsRes.modifiedCount}}`
+      `[CRON] Nightly analytics updated. Expired memberships: ${expiredSubsRes.modifiedCount}, audit logs pruned: ${prunedAuditRes.deletedCount}`
     );
 
     return {
       expired_memberships_updated: expiredSubsRes.modifiedCount,
       expired_members_updated: expiredMembersRes.modifiedCount,
+      audit_logs_pruned: prunedAuditRes.deletedCount,
       snapshot: snapshotDoc
     };
   }
