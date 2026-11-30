@@ -1,0 +1,1431 @@
+(function () {
+  class PulseFitPortalClient {
+    constructor(apiBaseUrl = window.PULSEFIT_API_URL || 'http://localhost:3000/api') {
+      this.apiBaseUrl = apiBaseUrl;
+      this.currentUser = null;
+    }
+
+    async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = '/index.html' } = {}) {
+      try {
+        const res = await fetch(this.apiBaseUrl + '/auth/me', { credentials: 'include' });
+        if (!res.ok) {
+          window.location.replace(redirectUrl);
+          return null;
+        }
+        const { user } = await res.json();
+
+        if (requiredUserType && user.userType !== requiredUserType) {
+          window.location.replace(redirectUrl);
+          return null;
+        }
+        if (requiredPermission && (!user.permissions || user.permissions[requiredPermission] !== true)) {
+          window.location.replace(redirectUrl);
+          return null;
+        }
+
+        this.currentUser = user;
+        return user;
+      } catch (err) {
+        window.location.replace(redirectUrl);
+        return null;
+      }
+    }
+
+    async apiQuery(queryCode, params = {}) {
+      const res = await fetch(this.apiBaseUrl + '/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ queryCode, params })
+      });
+
+      const payload = await res.json();
+      if (!res.ok || !payload.success) {
+        throw new Error(payload.error || 'Query failed: ' + queryCode);
+      }
+      return payload.data;
+    }
+
+    async apiCommand(commandCode, params = {}) {
+      const res = await fetch(this.apiBaseUrl + '/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ commandCode, params })
+      });
+
+      const payload = await res.json();
+      if (!res.ok || !payload.success) {
+        throw new Error(payload.error || 'Command failed: ' + commandCode);
+      }
+      return payload.data;
+    }
+
+    async logout(redirectUrl = '/index.html') {
+      await fetch(this.apiBaseUrl + '/auth/logout', { method: 'POST', credentials: 'include' });
+      sessionStorage.removeItem('pulsefit_user');
+      window.location.replace(redirectUrl);
+    }
+
+    setText(id, text) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    }
+
+    escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    downloadCsv(rows, filename) {
+      const csvContent = rows
+        .map((row) =>
+          row
+            .map((cell) => '"' + String(cell ?? '').replace(/"/g, '""') + '"')
+            .join(',')
+        )
+        .join('\n');
+
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  class PulseFitOwnerDashboard extends PulseFitPortalClient {
+      constructor() {
+      super();
+      this.dashboardData = null;
+      this.expiringData = null;
+      this.retentionData = null;
+      this.directoryData = null;
+      this.operationsData = { events: [], offers: [], notices: [], dietCharts: [] };
+      this.invoicesData = [];
+      this.plansData = [];
+      this.branchesData = [];
+
+      this.setupOwnerUI();
+      this.init();
+    }
+
+    setupOwnerUI() {
+      // 1. Auto-assign IDs to buttons missing an ID
+      const counts = {};
+      document.querySelectorAll('button').forEach((el) => {
+        if (el.id) return;
+        const key = el.getAttribute('data-owner-tab')
+          ? 'owner_' + el.getAttribute('data-owner-tab') + '_tab_btn'
+          : 'owner_' +
+            (el.textContent || 'control')
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_')
+              .replace(/^_|_$/g, '') +
+            '_btn';
+        counts[key] = (counts[key] || 0) + 1;
+        el.id = key + (counts[key] > 1 ? '_' + counts[key] : '');
+      });
+
+      // 2. Update "Add member account" button
+      const memberButton = document.querySelector('[data-owner-panel="members"] button');
+      if (memberButton) {
+        memberButton.id = 'owner_add_member_account_btn';
+        memberButton.innerHTML =
+          '<iconify-icon icon="lucide:user-plus" class="mr-2 align-middle"></iconify-icon>Add member account';
+      }
+
+      // 3. Inject live "Latest invoice" & "Membership Plans" cards into memberships panel
+      const membershipsPanel = document.querySelector('[data-owner-panel="memberships"]');
+      if (membershipsPanel) {
+        if (!document.getElementById('owner_previous_invoice_div')) {
+          const invoice = document.createElement('article');
+          invoice.id = 'owner_previous_invoice_div';
+          invoice.className = 'rounded-xl border border-border bg-card p-6';
+          invoice.innerHTML =
+            '<div class="flex flex-wrap items-start justify-between gap-4">' +
+            '<div><p class="text-sm font-medium text-muted-foreground">Latest invoice</p>' +
+            '<h3 id="latest-inv-title" class="mt-1 font-heading text-lg font-semibold">Loading latest billing...</h3>' +
+            '<p id="latest-inv-meta" class="mt-2 text-sm text-muted-foreground">Fetching from database</p></div>' +
+            '<span id="latest-inv-status" class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">—</span></div>' +
+            '<div class="mt-5 flex flex-wrap items-end justify-between gap-4 border-t border-border pt-4">' +
+            '<div><p class="text-xs text-muted-foreground">Amount received</p>' +
+            '<p id="latest-inv-amount" class="mt-1 font-heading text-2xl font-bold">₹0.00</p></div>' +
+            '<button id="owner_view_previous_invoice_btn" class="min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">' +
+            '<iconify-icon icon="lucide:eye" class="mr-2 align-middle"></iconify-icon>View invoice</button></div>';
+          membershipsPanel.appendChild(invoice);
+        }
+
+        if (!document.getElementById('owner_plans_manager_div')) {
+          const plansBox = document.createElement('section');
+          plansBox.id = 'owner_plans_manager_div';
+          plansBox.className = 'mt-6 rounded-xl border border-border bg-card p-6';
+          plansBox.innerHTML =
+            '<div class="flex flex-wrap items-center justify-between gap-3 mb-4">' +
+            '<div><h3 class="font-heading text-lg font-semibold">Membership Plans</h3>' +
+            '<p class="text-sm text-muted-foreground">Adjust pricing, PT inclusions, or toggle plan availability</p></div></div>' +
+            '<div id="owner-plans-list" class="grid gap-4 md:grid-cols-2"></div>';
+          membershipsPanel.appendChild(plansBox);
+        }
+      }
+
+      // 4. Default state: show 'overview' and hide other sections
+      this.selectOwnerTab('overview');
+
+      // 5. Switch visible section when a nav button is clicked
+      document.addEventListener('click', (e) => {
+        const tabBtn = e.target.closest('.owner-tab, [data-owner-tab]');
+        if (!tabBtn) return;
+
+        e.preventDefault();
+        const tab = tabBtn.getAttribute('data-owner-tab');
+        console.log(tab + ' tab button pressed');
+        this.selectOwnerTab(tab);
+      });
+    }
+    selectOwnerTab(tab) {
+      if (!tab) return;
+
+      document.querySelectorAll('.owner-panel').forEach((panel) => {
+        const isSelected = panel.getAttribute('data-owner-panel') === tab;
+        panel.classList.toggle('hidden', !isSelected);
+      });
+
+      document.querySelectorAll('.owner-tab, [data-owner-tab]').forEach((item) => {
+        const isVisible = item.getAttribute('data-owner-tab') === tab;
+        const isMobileNav = item.classList.contains('flex-col');
+
+        if (isMobileNav) {
+          item.className = isVisible
+            ? 'owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs font-semibold text-primary'
+            : 'owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs text-muted-foreground';
+        } else {
+          item.className = isVisible
+            ? 'owner-tab flex w-full items-center gap-3 rounded-lg bg-secondary px-4 py-3 font-semibold text-secondary-foreground'
+            : 'owner-tab flex w-full items-center gap-3 rounded-lg px-4 py-3 text-muted-foreground';
+        }
+
+        item.querySelectorAll('iconify-icon').forEach((icon) => {
+          icon.classList.toggle('text-primary', isVisible);
+        });
+      });
+    }
+
+    async init() {
+      const user = await this.enforceAuth({
+        requiredUserType: 'staff',
+        requiredPermission: 'can_view_analytics'
+      });
+      if (!user) return;
+
+      await this.loadAllMetrics();
+      this.bindActions();
+    }
+
+    async loadAllMetrics() {
+      try {
+        const permissions = (this.currentUser && this.currentUser.permissions) || {};
+        const canManageBilling = Boolean(permissions.can_manage_billing);
+
+        const bundle = await this.apiQuery('Q_OWNER_CONSOLE_INIT');
+
+        this.dashboardData = bundle.dashboard || {};
+        this.expiringData = bundle.expiryAlerts || { count: 0, expiring_memberships: [] };
+        this.retentionData = bundle.retentionAlerts || { count: 0, at_risk_members: [] };
+        this.branchesData = Array.isArray(bundle.branches) ? bundle.branches : [];
+        this.invoicesData = Array.isArray(bundle.recentInvoices) ? bundle.recentInvoices : [];
+        this.plansData = Array.isArray(bundle.plans) ? bundle.plans : [];
+        this.directoryData = bundle.memberDirectory || { kpis: {}, members: [] };
+        this.operationsData = bundle.operations || { events: [], offers: [], notices: [], dietCharts: [] };
+
+        const visits = this.dashboardData.visits || {};
+        const yoySeries = Array.isArray(this.dashboardData.yoy_chart_series)
+          ? this.dashboardData.yoy_chart_series
+          : [];
+
+        this.renderHeader(this.dashboardData);
+        this.renderKpis(this.dashboardData, this.expiringData);
+        this.renderYoYChart(yoySeries, 6);
+        this.hydrateOverviewCards(this.dashboardData, this.expiringData, this.retentionData);
+        this.hydrateOperationsCards(this.operationsData, this.dashboardData);
+        this.hydrateMembersPanel(this.directoryData);
+        this.hydrateAllDashboardTables(this.directoryData, this.expiringData);
+        this.renderVisits(visits);
+        this.renderYoYChart(yoySeries, 12);
+        this.renderRetention(this.retentionData);
+        this.renderLatestInvoiceCard(this.invoicesData);
+        this.renderPlansManager(this.plansData, canManageBilling);
+      } catch (err) {
+        console.error('[Owner Dashboard] Failed to load metrics:', err);
+      }
+    }
+
+    hydrateAllDashboardTables(directory, expiryAlerts) {
+      const tables = Array.from(document.querySelectorAll('table'));
+      const now = new Date();
+      const cutoff14d = new Date(Date.now() - 14 * 86400000);
+
+      // Table 1: "Active user details" (Header contains "Last visit")
+      const directoryTable = tables.find((t) => /last visit/i.test(t.textContent));
+      if (directoryTable && directory) {
+        const tbody = directoryTable.querySelector('tbody');
+        const membersList = Array.isArray(directory.members) ? directory.members : [];
+
+        if (tbody) {
+          tbody.innerHTML = membersList.length === 0
+            ? '<tr><td colspan="4" class="py-4 text-sm text-muted-foreground">No members found.</td></tr>'
+            : membersList
+                .map((m) => {
+                  const name = this.escapeHtml(m.full_name || 'Member');
+                  const code = this.escapeHtml(m.member_code || '');
+                  const plan = this.escapeHtml(m.plan_name || 'Standard Plan');
+                  const lastVisit = this.formatLastVisit(m.last_checkin_at);
+
+                  const isExpired =
+                    (m.membership_status && m.membership_status === 'expired') ||
+                    (m.expiry_date && new Date(m.expiry_date) <= now);
+                  const isInactive = !m.last_checkin_at || new Date(m.last_checkin_at) < cutoff14d;
+
+                  let actionHtml;
+                  if (isExpired) {
+                    actionHtml = `<button type="button" class="follow-up-btn rounded-full border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700" data-action="expired" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}" data-membership-id="${this.escapeHtml(m.membership_id || '')}">Expired</button>`;
+                  } else if (isInactive) {
+                    actionHtml = `<button type="button" class="follow-up-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-action="followup" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}" data-membership-id="${this.escapeHtml(m.membership_id || '')}">Follow up</button>`;
+                  } else {
+                    actionHtml = `<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>`;
+                  }
+
+                  return (
+                    '<tr class="border-t border-border">' +
+                    `<td class="py-3.5 pr-4 font-medium">${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
+                    `<td class="py-3.5 pr-4 text-sm">${plan}</td>` +
+                    `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${lastVisit}</td>` +
+                    `<td class="py-3.5">${actionHtml}</td>` +
+                    '</tr>'
+                  );
+                })
+                .join('');
+        }
+      }
+
+      // Table 2: "Memberships expiring soon" (Header contains "Expires")
+      const expiryTable = tables.find((t) => /expires/i.test(t.textContent));
+      if (expiryTable && expiryAlerts) {
+        const tbody = expiryTable.querySelector('tbody');
+        const list = Array.isArray(expiryAlerts.expiring_memberships) ? expiryAlerts.expiring_memberships : [];
+
+        if (tbody) {
+          tbody.innerHTML = list.length === 0
+            ? '<tr><td colspan="4" class="py-4 text-sm text-muted-foreground">No memberships expiring in the next 14 days.</td></tr>'
+            : list
+                .map((item) => {
+                  const isExpired = new Date(item.expiry_date) <= now;
+                  const daysLeft = Math.max(0, Math.ceil((new Date(item.expiry_date) - now) / 86400000));
+                  const name = this.escapeHtml((item.member && item.member.full_name) || 'Member');
+                  const code = this.escapeHtml((item.member && item.member.member_code) || '');
+                  const memberId = this.escapeHtml((item.member && item.member._id) || '');
+                  const planName = this.escapeHtml(item.plan_name || 'Standard Plan');
+
+                  const btnLabel = isExpired ? 'Expired' : 'Follow up';
+                  const btnAction = isExpired ? 'expired' : 'followup';
+                  const btnColor = isExpired ? 'text-red-600' : 'text-primary';
+
+                  return (
+                    '<tr class="border-t border-border">' +
+                    `<td class="py-3.5 pr-4 font-medium">${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
+                    `<td class="py-3.5 pr-4 text-sm">${planName}</td>` +
+                    `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${isExpired ? 'Expired' : `In ${daysLeft} day${daysLeft === 1 ? '' : 's'}`}</td>` +
+                    `<td class="py-3.5 text-right"><button type="button" class="follow-up-btn text-sm font-semibold ${btnColor} hover:underline" data-action="${btnAction}" data-member-id="${memberId}" data-member-name="${name}" data-membership-id="${this.escapeHtml(item._id)}">${btnLabel}</button></td>` +
+                    '</tr>'
+                  );
+                })
+                .join('');
+        }
+      }
+    }
+
+    openRenewMemberModal(memberId, memberName) {
+      const activePlans = (this.plansData || []).filter((p) => p.is_active);
+      const planOptions = activePlans
+        .map((p) => `<option value="${this.escapeHtml(p._id)}">${this.escapeHtml(p.name)} (₹${p.price})</option>`)
+        .join('');
+
+      const fieldStyle =
+        'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;background-color:#ffffff;color:#0f172a;appearance:auto;';
+
+      const formHtml =
+        `<form id="pf-renew-member-form" style="display:grid;gap:12px;">` +
+        `<div id="pf-renew-member-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>` +
+        `<p style="font-size:13px;color:#475569;margin:0;">Renewing subscription for <strong>${this.escapeHtml(memberName)}</strong>. Active plans stack onto their current expiry date.</p>` +
+        `<label style="font-size:13px;font-weight:600;color:#334155;">Select Plan<select name="plan_id" required style="${fieldStyle}">${planOptions}</select></label>` +
+        `<label style="font-size:13px;font-weight:600;color:#334155;">Payment Mode<select name="payment_mode" style="${fieldStyle}"><option value="UPI">UPI</option><option value="Card">Card</option><option value="Cash">Cash</option></select></label>` +
+        `<button type="submit" id="pf-renew-submit" style="margin-top:8px;padding:11px;background:#047857;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Confirm Renewal & Generate Invoice</button>` +
+        `</form>`;
+
+      this.openModal('Renew Membership', formHtml);
+
+      document.getElementById('pf-renew-member-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+
+        const btn = document.getElementById('pf-renew-submit');
+        const errBox = document.getElementById('pf-renew-member-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Processing...';
+
+        const fd = new FormData(e.target);
+        try {
+          await this.apiCommand('CMD_RENEW_MEMBERSHIP', {
+            member_id: memberId,
+            plan_id: fd.get('plan_id'),
+            payment_mode: fd.get('payment_mode')
+          });
+          this.closeModal();
+          await this.loadAllMetrics();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Confirm Renewal & Generate Invoice';
+        }
+      });
+    }
+
+    setTrend(id, value, suffix) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const isPositive = value >= 0;
+      el.textContent = (isPositive ? '↑ ' : '↓ ') + Math.abs(value) + suffix;
+    }
+
+    renderHeader(dashboard) {
+      const timeStr = new Date(dashboard.updated_at || Date.now()).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      const firstBranch = Array.isArray(dashboard.branches) ? dashboard.branches.at(0) : null;
+      const branchName = (firstBranch && firstBranch.name) || 'Main Branch';
+      const ownerName = (dashboard.owner && dashboard.owner.name) || 'Club Owner';
+      const initials = ownerName
+        .split(' ')
+        .map((n) => n.charAt(0) || '')
+        .join('')
+        .toUpperCase()
+        .slice(0, 2);
+
+      this.setText('club-updated-status', branchName + ' · Updated ' + timeStr);
+      this.setText('owner-initials', initials);
+    }
+
+    renderKpis(dashboard, expiryAlerts) {
+      const kpis = dashboard.kpis || {};
+      const monthName = new Date().toLocaleString('default', { month: 'long' });
+
+      this.setText('activeMembersHolder', (kpis.active_members || 0).toLocaleString('en-IN'));
+      this.setTrend('activeMembersGrowthHolder', kpis.active_members_growth_pct || 0, '% vs last month');
+
+      this.setText('kpi-revenue-label', monthName + ' revenue');
+      this.setText(
+        'monthlyRevenueHolder',
+        '₹' + (kpis.monthly_revenue || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })
+      );
+      this.setTrend('monthlyRevenueGrowthHolder', kpis.monthly_revenue_growth_pct || 0, '% year over year');
+
+      const retRate = kpis.retention_rate !== undefined ? Number(kpis.retention_rate).toFixed(1) : '100.0';
+      this.setText('retentionRateHolder', retRate + '%');
+      this.setTrend('retentionRateDelHolder', kpis.retention_delta_pts || 0, ' pts this quarter');
+
+      this.setText('kpi-at-risk-count', ((expiryAlerts && expiryAlerts.count) || 0).toString());
+    }
+
+    hydrateOverviewCards(dashboard, expiryAlerts, retentionAlerts) {
+      const kpis = dashboard.kpis || {};
+      const firstBranch = Array.isArray(dashboard.branches) ? dashboard.branches.at(0) : null;
+      const branchName = (firstBranch && firstBranch.name) || 'Main Branch';
+      const updatedTime = new Date(dashboard.updated_at || Date.now()).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+
+      const activeMembers = Number(kpis.active_members || 0);
+      const atRiskRenewalsCount = Number((expiryAlerts && expiryAlerts.count) || 0);
+      const inactiveRetentionCount = Number((retentionAlerts && retentionAlerts.count) || 0);
+
+      const atRiskEl =
+        document.getElementById('kpi-at-risk-count') ||
+        this.findCardMetricByHeading('At-risk renewals');
+      if (atRiskEl) atRiskEl.textContent = atRiskRenewalsCount.toLocaleString('en-IN');
+
+      const headerStatusEl =
+        document.getElementById('club-updated-status') ||
+        Array.from(document.querySelectorAll('p, span, div')).find(
+          (el) => el.children.length === 0 && /Updated\s+\d{1,2}:\d{2}/i.test(el.textContent)
+        );
+      if (headerStatusEl) {
+        headerStatusEl.textContent = `${branchName} · Updated ${updatedTime}`;
+      }
+
+      const retentionHeadingEl =
+        document.getElementById('retention-headline') ||
+        Array.from(document.querySelectorAll('h1, h2, h3, p')).find((el) =>
+          /members have not visited in 14 days/i.test(el.textContent)
+        );
+      if (retentionHeadingEl) {
+        retentionHeadingEl.textContent = `${inactiveRetentionCount} members have not visited in 14 days.`;
+      }
+
+      const visits = dashboard.visits || {};
+      const todayVisits = Number(visits.today || 0);
+      const quarterVisits = Number(visits.last_3_months || 0);
+
+      document.querySelectorAll('p, span, div').forEach((el) => {
+        if (el.children.length > 0) return;
+        const txt = el.textContent.trim();
+
+        if (/Published to [\d,]+ members/i.test(txt)) {
+          el.textContent = txt.replace(
+            /Published to [\d,]+ members/i,
+            `Published to ${activeMembers.toLocaleString('en-IN')} members`
+          );
+        } else if (/^\d+\s+registered$/i.test(txt)) {
+          el.textContent = `${todayVisits} registered`;
+        } else if (/^\d+\s+passes claimed this month$/i.test(txt)) {
+          el.textContent = `${quarterVisits} check-ins this quarter`;
+        } else if (/^\d+\s+active charts$/i.test(txt)) {
+          el.textContent = `${activeMembers} active profiles`;
+        }
+      });
+    }
+
+    findCardMetricByHeading(headingText) {
+      const target = headingText.trim().toLowerCase();
+      const labelEl = Array.from(document.querySelectorAll('p, span, h3, h4')).find(
+        (el) => el.children.length === 0 && el.textContent.trim().toLowerCase() === target
+      );
+      if (!labelEl || !labelEl.parentElement) return null;
+
+      return Array.from(labelEl.parentElement.querySelectorAll('p, div, span, h2, h3')).find(
+        (el) => el !== labelEl && el.children.length === 0 && /^[\d,—\-₹$]+$/.test(el.textContent.trim())
+      );
+    }
+    hydrateMembersPanel(directory) {
+      const panel = document.querySelector('[data-owner-panel="members"]');
+      if (!panel || !directory) return;
+
+      const kpis = directory.kpis || {};
+      const checkedInToday = Number(kpis.checked_in_today || 0);
+      const checkinDeltaPct = Number(kpis.checkin_delta_pct || 0);
+      const comparedWeekday = kpis.compared_weekday || 'last week';
+      const newThisMonth = Number(kpis.new_this_month || 0);
+      const completedOnboarding = Number(kpis.completed_onboarding || 0);
+      const atRiskCount = Number(kpis.at_risk_count || 0);
+
+      panel.querySelectorAll('p, span, div, h2, h3').forEach((el) => {
+        if (el.children.length > 0) return;
+        const txt = el.textContent.trim();
+
+        if (txt === '318') {
+          el.textContent = checkedInToday.toLocaleString('en-IN');
+        } else if (/^[+-]?\d+%\s+vs\s+\w+$/i.test(txt)) {
+          const sign = checkinDeltaPct >= 0 ? '+' : '';
+          el.textContent = `${sign}${checkinDeltaPct}% vs ${comparedWeekday}`;
+        } else if (txt === '74') {
+          el.textContent = newThisMonth.toLocaleString('en-IN');
+        } else if (/^\d+\s+completed onboarding$/i.test(txt)) {
+          el.textContent = `${completedOnboarding} completed onboarding`;
+        } else if (txt === '23') {
+          el.textContent = atRiskCount.toLocaleString('en-IN');
+        }
+      });
+    }
+
+    formatLastVisit(dateVal) {
+      if (!dateVal) return 'Never';
+      const dt = new Date(dateVal);
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const startOfYesterday = new Date(startOfToday);
+      startOfYesterday.setDate(startOfToday.getDate() - 1);
+
+      const timeStr = dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      if (dt >= startOfToday) return `Today, ${timeStr}`;
+      if (dt >= startOfYesterday) return 'Yesterday';
+      return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    }
+
+    renderVisits(visits) {
+      if (!visits) return;
+      const today = Number(visits.today || 0);
+      const last7d = Number(visits.last_7_days || 0);
+      const last3m = Number(visits.last_3_months || 0);
+      const last6m = Number(visits.last_6_months || 0);
+      const maxVisits = Math.max(last6m, 1);
+
+      const calcWidth = (val) => (val > 0 ? Math.max(6, Math.round((val / maxVisits) * 100)) : 0) + '%';
+
+      this.setText('visits-today', today.toLocaleString('en-IN') + ' visits');
+      this.setText('visits-7d', last7d.toLocaleString('en-IN') + ' visits');
+      this.setText('visits-3m', last3m.toLocaleString('en-IN') + ' visits');
+      this.setText('visits-6m', last6m.toLocaleString('en-IN') + ' visits');
+
+      const perfPanel = document.querySelector('[data-owner-panel="performance"]');
+      if (!perfPanel) return;
+
+      const labelMap = {
+        'today': today,
+        'last 7 days': last7d,
+        '3 months': last3m,
+        '6 months': last6m
+      };
+
+      perfPanel.querySelectorAll('p, span, div').forEach((el) => {
+        if (el.children.length > 0) return;
+        const label = el.textContent.trim().toLowerCase();
+
+        if (Object.hasOwn(labelMap, label)) {
+          const val = labelMap[label];
+          const rowHeader = el.parentElement;
+          const cardSection = rowHeader && rowHeader.parentElement;
+
+          if (rowHeader) {
+            const countEl = Array.from(rowHeader.children).find((child) => child !== el);
+            if (countEl) {
+              countEl.textContent = `${val.toLocaleString('en-IN')} ${val === 1 ? 'visit' : 'visits'}`;
+            }
+          }
+
+          if (cardSection) {
+            // Find the progress bar track inside this specific metric row
+            const track = rowHeader.nextElementSibling || cardSection.querySelector('div:not(:first-child)');
+            // Grab the innermost leaf bar element inside the track
+            const fillBar = track && (track.querySelector('div:empty, span:empty') || track.firstElementChild);
+            if (fillBar) {
+              fillBar.style.width = calcWidth(val);
+            }
+          }
+        }
+      });
+
+      const kpis = (this.dashboardData && this.dashboardData.kpis) || {};
+      const yoyPct = Number(kpis.yoy_revenue_pct ?? kpis.monthly_revenue_growth_pct ?? 0);
+      const currentMonthName = new Date().toLocaleString('default', { month: 'long' });
+
+      perfPanel.querySelectorAll('p, span, div, h2, h3').forEach((el) => {
+        if (el.children.length > 0) return;
+        const txt = el.textContent.trim();
+
+        if (txt === '12.7%' || /^[+-]?\d+(\.\d+)?%$/.test(txt)) {
+          el.textContent = `${yoyPct >= 0 ? '+' : ''}${yoyPct.toFixed(1)}%`;
+        } else if (/Revenue growth against .+ last year\.?/i.test(txt)) {
+          el.textContent = `Revenue growth against ${currentMonthName} last year.`;
+        }
+      });
+    }
+
+    renderYoYChart(series, monthsLimit) {
+      const container = document.getElementById('yoy-chart-bars');
+      if (!container) return;
+
+      if (!Array.isArray(series) || series.length === 0) {
+        container.innerHTML =
+          '<div style="color:#64748b; font-size:13px;">No invoice revenue recorded yet for chart period.</div>';
+        return;
+      }
+
+      const sliced = series.slice(-monthsLimit);
+      const maxRev = Math.max(...sliced.map((d) => d.revenue), 1);
+      const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+      container.innerHTML = sliced
+        .map((pt) => {
+          const heightPct = Math.max(10, Math.round((pt.revenue / maxRev) * 100));
+          const label = monthNames[(pt.month - 1) % 12];
+          return (
+            '<div style="display:flex; flex-direction:column; align-items:center; flex:1; height:100%; justify-content:flex-end; gap:6px;">' +
+            '<div title="₹' +
+            pt.revenue.toLocaleString('en-IN') +
+            '" style="width:100%; max-width:36px; height:' +
+            heightPct +
+            '%; background:#1d4ed8; border-radius:6px 6px 0 0;"></div>' +
+            '<span style="font-size:11px; color:#64748b;">' +
+            label +
+            '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+
+    renderExpiringTable(expiryAlerts) {
+      const count = (expiryAlerts && expiryAlerts.count) || 0;
+      this.setText('expiring-total-badge', 'View all ' + count);
+
+      const membershipsPanel = document.querySelector('[data-owner-panel="memberships"]');
+      const tbody =
+        document.getElementById('expiring-table-body') ||
+        (membershipsPanel && membershipsPanel.querySelector('tbody'));
+      if (!tbody) return;
+
+      const list = (expiryAlerts && expiryAlerts.expiring_memberships) || [];
+      if (list.length === 0) {
+        tbody.innerHTML =
+          '<tr><td colspan="4" class="py-4 text-sm text-muted-foreground">No memberships expiring in the next 14 days.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = list
+        .map((item) => {
+          const daysLeft = Math.max(0, Math.ceil((new Date(item.expiry_date) - new Date()) / 86400000));
+          const name = this.escapeHtml((item.member && item.member.full_name) || 'Member');
+          const code = this.escapeHtml((item.member && item.member.member_code) || '');
+          const memberId = this.escapeHtml((item.member && item.member._id) || '');
+          const planName = this.escapeHtml(item.plan_name || 'Standard Plan');
+
+          return (
+            '<tr class="border-t border-border">' +
+            `<td class="py-3.5 pr-4 font-medium">${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
+            `<td class="py-3.5 pr-4 text-sm">${planName}</td>` +
+            `<td class="py-3.5 pr-4 text-sm text-muted-foreground">In ${daysLeft} day${daysLeft === 1 ? '' : 's'}</td>` +
+            `<td class="py-3.5 text-right"><button class="follow-up-btn text-sm font-semibold text-primary hover:underline" data-member-id="${memberId}" data-membership-id="${this.escapeHtml(item._id)}">Follow up</button></td>` +
+            '</tr>'
+          );
+        })
+        .join('');
+    }
+
+    renderRetention(retentionAlerts) {
+const count = (retentionAlerts && retentionAlerts.count) || 0;
+this.setText('retention-headline', count + ' members have not visited in 14 days.');
+}
+renderLatestInvoiceCard(invoices) {
+const latest = Array.isArray(invoices) ? invoices.at(0) : null;
+if (!latest) {
+this.setText('latest-inv-title', 'No invoices recorded yet');
+this.setText('latest-inv-meta', 'New member sign-ups generate GST invoices automatically');
+this.setText('latest-inv-status', 'Empty');
+this.setText('latest-inv-amount', '₹0.00');
+return;
+}
+const firstLine = Array.isArray(latest.line_items) ? latest.line_items.at(0) : null;
+const memberName = latest.member?.full_name || 'Member';
+const issuedDate = new Date(latest.issued_at).toLocaleDateString('en-IN', {
+day: 'numeric',
+month: 'short',
+year: 'numeric'
+});
+this.setText('latest-inv-title', memberName + ' · ' + ((firstLine && firstLine.description) || 'Membership'));
+this.setText('latest-inv-meta', 'Invoice ' + latest.invoice_number + ' · Issued ' + issuedDate + ' (' + latest.payment_mode + ')');
+this.setText('latest-inv-status', latest.status.toUpperCase());
+this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }));
+}
+    renderPlansManager(plans, canEdit) {
+      const container = document.getElementById('owner-plans-list');
+      if (!container) return;
+
+      if (!plans || plans.length === 0) {
+        container.innerHTML = '<p class="text-sm text-muted-foreground">No membership plans configured.</p>';
+        return;
+      }
+
+      container.innerHTML = plans
+        .map((p) => {
+          const badge = p.is_active
+            ? '<span class="rounded-full bg-accent px-2.5 py-0.5 text-xs font-semibold text-accent-foreground">Active</span>'
+            : '<span class="rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-muted-foreground">Inactive</span>';
+
+          const actions = canEdit
+            ? '<div class="mt-4 flex gap-2">' +
+              '<button type="button" class="edit-plan-btn rounded-lg bg-secondary px-3 py-1.5 text-xs font-semibold" data-plan-id="' + this.escapeHtml(p._id) + '">Edit Plan</button>' +
+              '<button type="button" class="toggle-plan-btn rounded-lg border border-border px-3 py-1.5 text-xs font-semibold" data-plan-id="' + this.escapeHtml(p._id) + '" data-next-active="' + (!p.is_active) + '">' +
+              (p.is_active ? 'Deactivate' : 'Activate') + '</button></div>'
+            : '';
+
+          return (
+            '<div class="rounded-lg border border-border p-4">' +
+            '<div class="flex items-center justify-between gap-2">' +
+            '<h4 class="font-semibold">' + this.escapeHtml(p.name) + '</h4>' + badge + '</div>' +
+            '<p class="mt-1 text-xl font-bold">₹' + Number(p.price || 0).toLocaleString('en-IN') + ' <span class="text-xs font-normal text-muted-foreground">/ ' + this.escapeHtml(p.duration_type) + '</span></p>' +
+            '<p class="mt-2 text-xs text-muted-foreground">PT Sessions: ' + (p.features?.pt_sessions_included ?? 0) + ' · Freeze Days: ' + (p.features?.freeze_days_allowed ?? 0) + '</p>' +
+            actions +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+    bindActions() {
+      const findButton = (ids, labelMatch) => {
+        for (let i = 0; i < ids.length; i++) {
+          const byId = document.getElementById(ids[i]);
+          if (byId) return byId;
+        }
+        const normalizedTarget = labelMatch.replace(/[-_]+/g, ' ').toLowerCase();
+        return Array.from(document.querySelectorAll('button, a')).find((el) => {
+          const text = el.textContent.replace(/[-_\s]+/g, ' ').trim().toLowerCase();
+          return text === normalizedTarget || text.includes(normalizedTarget);
+        });
+      };
+
+      const bindModalBtn = (ids, label, handler) => {
+        const btn = findButton(ids, label);
+        if (btn) {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            handler();
+          });
+        }
+      };
+
+      // 1. Live Club Operations Modals
+      bindModalBtn(['owner_manage_events_btn'], 'manage events', () => this.openCreateEventModal());
+      bindModalBtn(['owner_manage_offers_btn'], 'manage offers', () => this.openCreateOfferModal());
+      bindModalBtn(['owner_manage_notices_btn'], 'manage notices', () => this.openCreateNoticeModal());
+      bindModalBtn(['owner_add_diet_chart_btn'], 'add diet chart', () => this.openAssignDietChartModal());
+      bindModalBtn(
+        ['owner_view_member_charts_btn', 'view-member-charts-btn'],
+        'view member charts',
+        () => this.openViewDietChartsModal()
+      );
+
+      // 2. Remaining placeholder triggers
+      const placeholderButtons = [
+        { ids: ['owner_add_member_note_btn'], label: 'add member note', log: 'Add member note button pressed' },
+        { ids: ['owner_schedule_outreach_btn'], label: 'schedule outreach', log: 'Schedule outreach button pressed' }
+      ];
+
+      placeholderButtons.forEach(({ ids, label, log }) => {
+        const btn = findButton(ids, label);
+        if (btn) {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            console.log(log, btn);
+          });
+        }
+      });
+
+      // 3. Live "Add member account" button -> Modal + CMD_ADD_MEMBER
+      const rawAddMemberBtn = findButton(['owner_add_member_account_btn'], 'add member account');
+      if (rawAddMemberBtn) {
+        const addMemberBtn = rawAddMemberBtn.cloneNode(true);
+        rawAddMemberBtn.replaceWith(addMemberBtn);
+        addMemberBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.openAddMemberModal();
+        });
+      }
+
+      // 4. Live "View invoice" button -> Invoice Details Modal
+      const viewInvoiceBtn = findButton(['owner_view_previous_invoice_btn'], 'view invoice');
+      if (viewInvoiceBtn) {
+        viewInvoiceBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          this.openLatestInvoiceModal();
+        });
+      }
+
+      // 5. Live "Export performance" button -> CSV Download
+      const exportPerfBtn = findButton(['owner_export_performance_btn'], 'export performance');
+      if (exportPerfBtn) {
+        exportPerfBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          const v = (this.dashboardData && this.dashboardData.visits) || {};
+          const rows = [
+            ['Metric Period', 'Total Visits'],
+            ['Today', v.today || 0],
+            ['Last 7 Days', v.last_7_days || 0],
+            ['Last 3 Months', v.last_3_months || 0],
+            ['Last 6 Months', v.last_6_months || 0]
+          ];
+          this.downloadCsv(rows, 'club-performance-visits.csv');
+        });
+      }
+
+      // 6. Retention CSV export
+      const retentionBtn = findButton(
+        ['create-followup-btn', 'owner_create_follow_up_list_btn', 'owner_create_followup_list_btn'],
+        'create follow up list'
+      );
+      if (retentionBtn) {
+        retentionBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          this.exportRetentionCsv(this.retentionData && this.retentionData.at_risk_members);
+        });
+      }
+
+      // 7. Delegated clicks for Plan Edit, Plan Toggle, and Follow-up / Expired / Renew
+      document.addEventListener('click', async (e) => {
+        const toggleBtn = e.target.closest('.toggle-plan-btn');
+        if (toggleBtn) {
+          const planId = toggleBtn.getAttribute('data-plan-id');
+          const nextActive = toggleBtn.getAttribute('data-next-active') === 'true';
+          toggleBtn.disabled = true;
+          try {
+            await this.apiCommand('CMD_UPDATE_PLAN', { plan_id: planId, is_active: nextActive });
+            await this.loadAllMetrics();
+          } catch (err) {
+            alert(err.message);
+            toggleBtn.disabled = false;
+          }
+          return;
+        }
+
+        const editBtn = e.target.closest('.edit-plan-btn');
+        if (editBtn) {
+          const planId = editBtn.getAttribute('data-plan-id');
+          const plan = this.plansData.find((p) => p._id === planId);
+          if (plan) this.openEditPlanModal(plan);
+          return;
+        }
+
+        const followUpBtn = e.target.closest('.follow-up-btn');
+        if (followUpBtn) {
+          e.preventDefault();
+          const action = followUpBtn.getAttribute('data-action') || 'followup';
+          const memberId = followUpBtn.getAttribute('data-member-id');
+          const memberName = followUpBtn.getAttribute('data-member-name') || 'Member';
+
+          if (action === 'expired') {
+            this.openExpiredConfirmModal(memberId, memberName);
+          } else if (action === 'renew') {
+            followUpBtn.dispatchEvent(
+              new CustomEvent('renew', { bubbles: true, detail: { memberId, memberName } })
+            );
+            this.openRenewMemberModal(memberId, memberName);
+          } else {
+            await this.handleFollowUp(followUpBtn);
+          }
+        }
+      });
+
+      // 8. YoY Chart toggles (12m / 6m)
+          const btn12m = findButton(['btn-12m', 'owner_12m_btn'], '12m');
+    const btn6m = findButton(['btn-6m', 'owner_6m_btn'], '6m');
+    if (btn12m && btn6m) {
+      btn6m.classList.add('active');
+      btn12m.classList.remove('active');
+
+      btn6m.addEventListener('click', (e) => {
+        e.preventDefault();
+        btn6m.classList.add('active');
+        btn12m.classList.remove('active');
+        this.renderYoYChart(this.dashboardData && this.dashboardData.yoy_chart_series, 6);
+      });
+      btn12m.addEventListener('click', (e) => {
+        e.preventDefault();
+        btn12m.classList.add('active');
+        btn6m.classList.remove('active');
+        this.renderYoYChart(this.dashboardData && this.dashboardData.yoy_chart_series, 12);
+      });
+    }
+      // 9. Expiring Renewals CSV export
+      const exportBtn = findButton(['export-btn', 'owner_export_btn'], 'export');
+      if (exportBtn) {
+        exportBtn.addEventListener('click', () => {
+          this.exportCsv(
+            this.expiringData && this.expiringData.expiring_memberships,
+            'expiring-renewals.csv'
+          );
+        });
+      }
+
+      // 10. Mobile Sidebar Drawer Toggle
+      const sidebar = document.getElementById('sidebar');
+      const overlay = document.getElementById('sidebar-overlay');
+      const openBtn = document.getElementById('open-sidebar-btn');
+      const closeBtn = document.getElementById('close-sidebar-btn');
+
+      const toggleSidebar = (isOpen) => {
+        if (sidebar) sidebar.classList.toggle('open', isOpen);
+        if (overlay) overlay.classList.toggle('open', isOpen);
+      };
+
+      if (openBtn) openBtn.addEventListener('click', () => toggleSidebar(true));
+      if (closeBtn) closeBtn.addEventListener('click', () => toggleSidebar(false));
+      if (overlay) overlay.addEventListener('click', () => toggleSidebar(false));
+
+      // 11. Logout
+      const logoutBtn = document.getElementById('logout-btn');
+      if (logoutBtn) {
+        logoutBtn.addEventListener('click', () => {
+          this.logout('/index.html');
+        });
+      }
+    }
+
+    closeModal() {
+      const existing = document.getElementById('pulsefit-dynamic-modal');
+      if (existing) existing.remove();
+    }
+    openModal(title, bodyHtml) {
+      this.closeModal();
+      const backdrop = document.createElement('div');
+      backdrop.id = 'pulsefit-dynamic-modal';
+      backdrop.style.cssText =
+        'position:fixed;inset:0;background:rgba(15,23,42,0.6);display:flex;align-items:center;justify-content:center;z-index:9999;padding:16px;overflow-y:auto;';
+      backdrop.innerHTML =
+        '<div style="background:#ffffff;color:#0f172a;border-radius:14px;max-width:460px;width:100%;max-height:90vh;overflow-y:auto;padding:24px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.25);position:relative;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;border-bottom:1px solid #e2e8f0;padding-bottom:12px;">' +
+        '<h3 style="font-size:18px;font-weight:700;margin:0;color:#0f172a;">' + this.escapeHtml(title) + '</h3>' +
+        '<button type="button" id="pf-modal-close" aria-label="Close" style="background:#f1f5f9;color:#0f172a;border:none;border-radius:8px;width:32px;height:32px;font-size:20px;line-height:1;cursor:pointer;">&times;</button>' +
+        '</div>' + bodyHtml + '</div>';
+
+      document.body.appendChild(backdrop);
+      document.getElementById('pf-modal-close').addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeModal();
+      });
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) this.closeModal();
+      });
+    }
+
+    openAddMemberModal() {
+      const activePlans = (this.plansData || []).filter((p) => p.is_active);
+      const planOptions = activePlans.length
+        ? activePlans
+            .map((p) => '<option value="' + this.escapeHtml(p._id) + '">' + this.escapeHtml(p.name) + ' (₹' + p.price + ')</option>')
+            .join('')
+        : '<option value="" disabled selected>No active plans available</option>';
+
+      const branchOptions = (this.branchesData || []).length
+        ? this.branchesData
+            .map((b) => '<option value="' + this.escapeHtml(b._id) + '">' + this.escapeHtml(b.name) + '</option>')
+            .join('')
+        : '<option value="" disabled selected>No branches available</option>';
+
+      const fieldStyle =
+        'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;background-color:#ffffff;color:#0f172a;appearance:auto;';
+
+      const formHtml =
+        '<form id="pf-add-member-form" style="display:grid;gap:12px;">' +
+        '<div id="pf-add-member-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Full Name<input name="full_name" type="text" required style="' + fieldStyle + '" placeholder="e.g. Kabir Nair"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" required value="Member@123" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Payment Mode<select name="payment_mode" style="' + fieldStyle + '"><option value="UPI">UPI</option><option value="Card">Card</option><option value="Cash">Cash</option></select></label>' +
+        '<button type="submit" id="pf-add-member-submit" style="margin-top:8px;padding:11px;background:#1d4ed8;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Create Member & Generate Invoice</button>' +
+        '</form>';
+
+      this.openModal('Add Member Account', formHtml);
+
+      const form = document.getElementById('pf-add-member-form');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+
+        const btn = document.getElementById('pf-add-member-submit');
+        const errBox = document.getElementById('pf-add-member-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Creating...';
+
+        const fd = new FormData(form);
+        const params = Object.fromEntries(fd.entries());
+
+        try {
+          await this.apiCommand('CMD_ADD_MEMBER', params);
+          this.closeModal();
+          await this.loadAllMetrics();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Create Member & Generate Invoice';
+        }
+      });
+    }
+    openEditPlanModal(plan) {
+      const fieldStyle =
+        'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;background-color:#ffffff;color:#0f172a;';
+      const formHtml =
+        '<form id="pf-edit-plan-form" style="display:grid;gap:12px;">' +
+        '<div id="pf-edit-plan-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Plan Name<input name="name" required value="' + this.escapeHtml(plan.name) + '" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Price (₹)<input name="price" type="number" step="0.01" required value="' + this.escapeHtml(plan.price) + '" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">PT Sessions Included<input name="pt_sessions_included" type="number" value="' + (plan.features?.pt_sessions_included ?? 0) + '" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Freeze Days Allowed<input name="freeze_days_allowed" type="number" value="' + (plan.features?.freeze_days_allowed ?? 0) + '" style="' + fieldStyle + '"/></label>' +
+        '<button type="submit" id="pf-edit-plan-submit" style="margin-top:8px;padding:11px;background:#1d4ed8;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Save Plan Changes</button>' +
+        '</form>';
+
+      this.openModal('Edit Membership Plan', formHtml);
+
+      document.getElementById('pf-edit-plan-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const btn = document.getElementById('pf-edit-plan-submit');
+        const errBox = document.getElementById('pf-edit-plan-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+
+        const fd = new FormData(e.target);
+        try {
+          await this.apiCommand('CMD_UPDATE_PLAN', {
+            plan_id: plan._id,
+            name: fd.get('name'),
+            price: parseFloat(fd.get('price')),
+            pt_sessions_included: parseInt(fd.get('pt_sessions_included'), 10),
+            freeze_days_allowed: parseInt(fd.get('freeze_days_allowed'), 10),
+            multi_branch_access: Boolean(plan.features?.multi_branch_access)
+          });
+          this.closeModal();
+          await this.loadAllMetrics();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Save Plan Changes';
+        }
+      });
+    }
+
+
+
+    openLatestInvoiceModal() {
+      const inv = Array.isArray(this.invoicesData) ? this.invoicesData.at(0) : null;
+      if (!inv) {
+        alert('No invoice available to display.');
+        return;
+      }
+
+      const html =
+        '<div style="font-size:14px;display:grid;gap:8px;color:#0f172a;">' +
+        '<div><strong>Invoice #:</strong> ' + this.escapeHtml(inv.invoice_number) + '</div>' +
+        '<div><strong>Member:</strong> ' + this.escapeHtml(inv.member?.full_name || 'Member') + ' (' + this.escapeHtml(inv.member?.member_code || '') + ')</div>' +
+        '<div><strong>Payment Mode:</strong> ' + this.escapeHtml(inv.payment_mode) + '</div>' +
+        '<div><strong>Subtotal:</strong> ₹' + Number(inv.subtotal || 0).toFixed(2) + '</div>' +
+        '<div><strong>GST (18%):</strong> ₹' + Number(inv.tax_amount || 0).toFixed(2) + '</div>' +
+        '<div style="font-size:16px;border-top:1px solid #e2e8f0;padding-top:8px;"><strong>Total Paid:</strong> ₹' + Number(inv.total_amount || 0).toFixed(2) + '</div>' +
+        '</div>';
+
+      this.openModal('Invoice Summary', html);
+    }
+
+    async handleFollowUp(btn) {
+      btn.disabled = true;
+      btn.textContent = 'Sending...';
+      try {
+        await this.apiCommand('CMD_LOG_EXPIRY_REMINDER', {
+          member_id: btn.getAttribute('data-member-id'),
+          membership_id: btn.getAttribute('data-membership-id'),
+          channel: 'whatsapp',
+          delivery_status: 'sent',
+          follow_up_outcome: 'contacted',
+          notes: 'Renewal reminder triggered from Owner Console',
+          trigger_window: '14_days'
+        });
+
+        // Transition button state & label to "Renew"
+        btn.disabled = false;
+        btn.textContent = 'Renew';
+        btn.setAttribute('data-action', 'renew');
+        btn.classList.remove('text-primary');
+        btn.classList.add('text-emerald-700');
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Retry';
+        alert(err.message);
+      }
+    }
+
+    openExpiredConfirmModal(memberId, memberName) {
+      const bodyHtml =
+        `<div style="display:grid;gap:16px;font-size:14px;color:#334155;">` +
+        `<p style="margin:0;"><strong>${this.escapeHtml(memberName)}</strong>'s membership has expired. Would you like to renew their membership now?</p>` +
+        `<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">` +
+        `<button type="button" id="pf-expired-back-btn" style="padding:10px 16px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Go back</button>` +
+        `<button type="button" id="pf-expired-proceed-btn" style="padding:10px 16px;border:none;background:#047857;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Proceed</button>` +
+        `</div>` +
+        `</div>`;
+
+      this.openModal('Membership Expired', bodyHtml);
+
+      document.getElementById('pf-expired-back-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        this.closeModal();
+      });
+
+      document.getElementById('pf-expired-proceed-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        e.target.dispatchEvent(
+          new CustomEvent('renew', { bubbles: true, detail: { memberId, memberName } })
+        );
+        this.openRenewMemberModal(memberId, memberName);
+      });
+    }
+
+    exportCsv(list, filename) {
+      const rows = [['Member Name', 'Member Code', 'Plan', 'Phone Last 4', 'Expiry Date']];
+      (list || []).forEach((m) => {
+        rows.push([
+          m.member ? m.member.full_name : '',
+          m.member ? m.member.member_code : '',
+          m.plan_name || '',
+          m.member ? m.member.phone_last4 : '',
+          new Date(m.expiry_date).toLocaleDateString()
+        ]);
+      });
+      this.downloadCsv(rows, filename);
+    }
+    exportRetentionCsv(list) {
+      const rows = [['Member Name', 'Member Code', 'Phone Last 4', 'Last Check-in']];
+      (list || []).forEach((m) => {
+        rows.push([
+          m.full_name,
+          m.member_code,
+          m.phone_last4,
+          m.last_checkin_at ? new Date(m.last_checkin_at).toLocaleDateString() : 'Never'
+        ]);
+      });
+      this.downloadCsv(rows, 'pulsefit-retention-list.csv');
+    }
+
+    hydrateOperationsCards(ops, dashboard) {
+      const activeMembers = Number((dashboard && dashboard.kpis && dashboard.kpis.active_members) || 0);
+      const latestEvent = Array.isArray(ops.events) ? ops.events.at(0) : null;
+      const latestOffer = Array.isArray(ops.offers) ? ops.offers.at(0) : null;
+      const latestNotice = Array.isArray(ops.notices) ? ops.notices.at(0) : null;
+      const dietCharts = Array.isArray(ops.dietCharts) ? ops.dietCharts : [];
+
+      const findCardByLabel = (label) => {
+        const target = label.toLowerCase();
+        const tag = Array.from(document.querySelectorAll('p, span')).find(
+          (el) => el.children.length === 0 && el.textContent.trim().toLowerCase() === target
+        );
+        return tag ? tag.closest('article, section, div.rounded-xl') : null;
+      };
+
+      const eventsCard = findCardByLabel('events');
+      if (eventsCard && latestEvent) {
+        const h3 = eventsCard.querySelector('h3, h4');
+        if (h3) h3.textContent = latestEvent.title;
+        const sub = h3 && h3.nextElementSibling;
+        if (sub) sub.textContent = latestEvent.schedule_text;
+
+        eventsCard.querySelectorAll('p, span, div').forEach((el) => {
+          if (el.children.length > 0) return;
+          if (/registered/i.test(el.textContent)) {
+            el.textContent = `${latestEvent.registered_count} registered`;
+          } else if (/capacity/i.test(el.textContent)) {
+            el.textContent = `${latestEvent.capacity} capacity`;
+          }
+        });
+      }
+
+      const offersCard = findCardByLabel('offers & promotions');
+      if (offersCard && latestOffer) {
+        const h3 = offersCard.querySelector('h3, h4');
+        if (h3) h3.textContent = latestOffer.title;
+        const sub = h3 && h3.nextElementSibling;
+        if (sub) sub.textContent = latestOffer.description;
+
+        offersCard.querySelectorAll('p, span, div').forEach((el) => {
+          if (el.children.length > 0) return;
+          if (/check-ins|claimed/i.test(el.textContent)) {
+            el.textContent = `${latestOffer.claims_count} passes claimed`;
+          }
+        });
+      }
+
+      const noticeCard = findCardByLabel('maintenance notice');
+      if (noticeCard && latestNotice) {
+        const h3 = noticeCard.querySelector('h3, h4');
+        if (h3) h3.textContent = latestNotice.title;
+        const sub = h3 && h3.nextElementSibling;
+        if (sub) {
+          sub.textContent = `${latestNotice.schedule_window} · Published to ${activeMembers} members`;
+        }
+      }
+
+      const dietCard = findCardByLabel('recommended diet charts');
+      if (dietCard) {
+        dietCard.querySelectorAll('p, span, div').forEach((el) => {
+          if (el.children.length > 0) return;
+          if (/active profiles|active charts/i.test(el.textContent)) {
+            el.textContent = `${dietCharts.length} assigned chart${dietCharts.length === 1 ? '' : 's'}`;
+          }
+        });
+      }
+    }
+
+    getBranchSelectHtml() {
+      return (this.branchesData || [])
+        .map((b) => `<option value="${this.escapeHtml(b._id)}">${this.escapeHtml(b.name)}</option>`)
+        .join('');
+    }
+
+    openCreateEventModal() {
+      const style = 'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;';
+      const html =
+        `<form id="pf-event-form" style="display:grid;gap:12px;">` +
+        `<label style="font-size:13px;font-weight:600;">Branch<select name="branch_id" required style="${style}">${this.getBranchSelectHtml()}</select></label>` +
+        `<label style="font-size:13px;font-weight:600;">Event Title<input name="title" required placeholder="e.g. HIIT Bootcamp" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Schedule Display<input name="schedule_text" required placeholder="Saturday · 10:00 AM · Studio A" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Event Date<input name="event_date" type="datetime-local" required style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Zone<input name="zone" required value="Studio B" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Capacity<input name="capacity" type="number" min="1" required value="20" style="${style}"/></label>` +
+        `<button type="submit" style="margin-top:6px;padding:11px;background:#1d4ed8;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Publish Event</button>` +
+        `</form>`;
+
+      this.openModal('Create Club Event', html);
+      document.getElementById('pf-event-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const params = Object.fromEntries(new FormData(e.target).entries());
+        await this.apiCommand('CMD_CREATE_EVENT', params);
+        this.closeModal();
+        await this.loadAllMetrics();
+      });
+    }
+
+    openCreateOfferModal() {
+      const style = 'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;';
+      const html =
+        `<form id="pf-offer-form" style="display:grid;gap:12px;">` +
+        `<label style="font-size:13px;font-weight:600;">Branch<select name="branch_id" required style="${style}">${this.getBranchSelectHtml()}</select></label>` +
+        `<label style="font-size:13px;font-weight:600;">Offer Title<input name="title" required placeholder="e.g. Bring-a-Friend Pass" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Description<input name="description" required placeholder="Available to Annual Pro members" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Eligible Plan<input name="eligible_plan_name" required value="Annual Pro" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Valid Until<input name="valid_until" type="date" required style="${style}"/></label>` +
+        `<button type="submit" style="margin-top:6px;padding:11px;background:#1d4ed8;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Launch Offer</button>` +
+        `</form>`;
+
+      this.openModal('Create Offer / Promotion', html);
+      document.getElementById('pf-offer-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const params = Object.fromEntries(new FormData(e.target).entries());
+        await this.apiCommand('CMD_CREATE_OFFER', params);
+        this.closeModal();
+        await this.loadAllMetrics();
+      });
+    }
+
+    openCreateNoticeModal() {
+      const style = 'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;';
+      const html =
+        `<form id="pf-notice-form" style="display:grid;gap:12px;">` +
+        `<label style="font-size:13px;font-weight:600;">Branch<select name="branch_id" required style="${style}">${this.getBranchSelectHtml()}</select></label>` +
+        `<label style="font-size:13px;font-weight:600;">Notice Title<input name="title" required placeholder="e.g. Steam Room Maintenance" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Time Window<input name="schedule_window" required placeholder="Thursday · 2:00–5:00 PM" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Affected Zone<input name="affected_zone" required value="Recovery Zone" style="${style}"/></label>` +
+        `<button type="submit" style="margin-top:6px;padding:11px;background:#1d4ed8;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Publish Live Notice</button>` +
+        `</form>`;
+
+      this.openModal('Publish Maintenance Notice', html);
+      document.getElementById('pf-notice-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const params = Object.fromEntries(new FormData(e.target).entries());
+        await this.apiCommand('CMD_CREATE_NOTICE', params);
+        this.closeModal();
+        await this.loadAllMetrics();
+      });
+    }
+
+    openAssignDietChartModal() {
+      const style = 'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;';
+      const members = (this.directoryData && this.directoryData.members) || [];
+      const memberOptions = members
+        .map((m) => `<option value="${this.escapeHtml(m._id)}">${this.escapeHtml(m.full_name)} (${this.escapeHtml(m.member_code)})</option>`)
+        .join('');
+
+      const html =
+        `<form id="pf-diet-form" style="display:grid;gap:12px;">` +
+        `<label style="font-size:13px;font-weight:600;">Assign to Member<select name="member_id" required style="${style}">${memberOptions}</select></label>` +
+        `<label style="font-size:13px;font-weight:600;">Plan Title<input name="title" required placeholder="e.g. Lean Muscle 2200 kcal" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Goal<input name="goal" required value="Strength & Conditioning" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Daily Calories (kcal)<input name="daily_calories" type="number" required value="2200" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Daily Protein Target (g)<input name="protein_g" type="number" required value="140" style="${style}"/></label>` +
+        `<label style="font-size:13px;font-weight:600;">Meal Guidance<textarea name="notes" rows="3" required placeholder="Breakfast: Oats & Eggs&#10;Lunch: Chicken/Paneer & Rice" style="${style}"></textarea></label>` +
+        `<button type="submit" style="margin-top:6px;padding:11px;background:#1d4ed8;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Assign Diet Chart</button>` +
+        `</form>`;
+this.openModal('Assign Member Diet Chart', html);
+document.getElementById('pf-diet-form').addEventListener('submit', async (e) => {
+e.preventDefault();
+const params = Object.fromEntries(new FormData(e.target).entries());
+await this.apiCommand('CMD_ASSIGN_DIET_CHART', params);
+this.closeModal();
+await this.loadAllMetrics();
+});
+}
+    openViewDietChartsModal() {
+      const charts = (this.operationsData && this.operationsData.dietCharts) || [];
+      if (charts.length === 0) {
+        this.openModal('Assigned Diet Charts', '<p style="font-size:14px;color:#64748b;">No diet charts assigned yet.</p>');
+        return;
+      }
+
+      const listHtml = charts
+        .map((c) => {
+          const chartId = this.escapeHtml(c._id);
+          const memberName = this.escapeHtml((c.member && c.member.full_name) || 'Member');
+          const memberCode = this.escapeHtml((c.member && c.member.member_code) || '');
+          const mealsHtml = (c.meals || [])
+            .map((m) => '<li><strong>' + this.escapeHtml(m.meal_time) + ':</strong> ' + this.escapeHtml(m.items) + ' (' + m.protein_g + 'g protein)</li>')
+            .join('');
+
+          return (
+            '<div class="pf-diet-card" data-chart-id="' + chartId + '" style="border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">' +
+            '<div>' +
+            '<div style="font-weight:700;font-size:15px;">' + this.escapeHtml(c.title) + '</div>' +
+            '<div style="font-size:12px;color:#475569;margin-top:2px;">Assigned to: <strong>' + memberName + '</strong> (' + memberCode + ') · ' + c.daily_calories + ' kcal</div>' +
+            '</div>' +
+            '<button type="button" class="pf-delete-diet-btn" data-chart-id="' + chartId + '" title="Unassign diet chart" aria-label="Unassign diet chart" style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;border-radius:6px;width:28px;height:28px;font-size:16px;font-weight:700;line-height:1;cursor:pointer;flex-shrink:0;">&times;</button>' +
+            '</div>' +
+            '<ul style="margin:8px 0 0 16px;font-size:13px;color:#334155;display:grid;gap:4px;">' + mealsHtml + '</ul>' +
+            '</div>'
+          );
+        })
+        .join('');
+
+      this.openModal('Assigned Member Diet Charts', '<div id="pf-diet-charts-list">' + listHtml + '</div>');
+
+      const listContainer = document.getElementById('pf-diet-charts-list');
+      if (listContainer) {
+        listContainer.addEventListener('click', async (e) => {
+          const delBtn = e.target.closest('.pf-delete-diet-btn');
+          if (!delBtn) return;
+
+          e.preventDefault();
+          const chartId = delBtn.getAttribute('data-chart-id');
+          delBtn.disabled = true;
+          delBtn.textContent = '…';
+
+          try {
+            await this.apiCommand('CMD_DELETE_DIET_CHART', { diet_chart_id: chartId });
+            const card = delBtn.closest('.pf-diet-card');
+            if (card) card.remove();
+
+            if (this.operationsData && Array.isArray(this.operationsData.dietCharts)) {
+              this.operationsData.dietCharts = this.operationsData.dietCharts.filter((c) => c._id !== chartId);
+            }
+            if (listContainer.children.length === 0) {
+              listContainer.innerHTML = '<p style="font-size:14px;color:#64748b;">No diet charts assigned yet.</p>';
+            }
+            await this.loadAllMetrics();
+          } catch (err) {
+            delBtn.disabled = false;
+            delBtn.innerHTML = '&times;';
+            alert(err.message);
+          }
+        });
+      }
+    }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+new PulseFitOwnerDashboard();
+});
+})();

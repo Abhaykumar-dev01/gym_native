@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Screen</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&family=Poppins:wght@100..900&family=Fira+Code:wght@300..700&family=Plus+Jakarta+Sans:wght@200;300;400;500;600;700;800&display=swap" rel="stylesheet" />
+    
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://code.iconify.design/iconify-icon/3.0.0/iconify-icon.min.js"></script>
+    <style type="text/tailwindcss">
+      @theme inline {
+        --color-background: var(--background);
+        --color-foreground: var(--foreground);
+        --color-primary: var(--primary);
+        --color-primary-foreground: var(--primary-foreground);
+        --color-secondary: var(--secondary);
+        --color-secondary-foreground: var(--secondary-foreground);
+        --color-tertiary: var(--tertiary);
+        --color-tertiary-foreground: var(--tertiary-foreground);
+        --color-muted: var(--muted);
+        --color-muted-foreground: var(--muted-foreground);
+        --color-accent: var(--accent);
+        --color-accent-foreground: var(--accent-foreground);
+        --color-destructive: var(--destructive);
+        --color-destructive-foreground: var(--destructive-foreground);
+        --color-card: var(--card);
+        --color-card-foreground: var(--card-foreground);
+        --color-popover: var(--popover);
+        --color-popover-foreground: var(--popover-foreground);
+        --color-border: var(--border);
+        --color-input: var(--input);
+        --color-ring: var(--ring);
+        --radius-sm: calc(var(--radius) - 4px);
+        --radius-md: calc(var(--radius) - 2px);
+        --radius-lg: var(--radius);
+        --font-family-sans: var(--font-sans);
+        --font-family-heading: var(--font-heading);
+        --font-family-mono: var(--font-mono);
+        /* Tailwind v4's font namespace is --font-*, NOT --font-family-*.
+         *
+         * Without this line the font-heading utility does not exist at all,
+         * so every h1–h6 the design prompt mandates (font-heading) silently
+         * inherited the body's font-sans. A user could set --font-heading a
+         * dozen times, watch the tool report success, and never see the
+         * typeface change — the "font applied but not reflected" report.
+         *
+         * font-sans and font-mono are Tailwind built-ins and already read
+         * :root, which is why only headings were broken. The fallback chain
+         * keeps themes that never set a heading font rendering the body face
+         * instead of nothing. */
+        --font-heading: var(--font-heading, var(--font-sans, ui-sans-serif, system-ui, sans-serif));
+      }
+
+      /* Every filled surface carries its own text colour.
+       *
+       * Without this, <div class="bg-accent"> inherits --foreground from
+       * <html> — a colour chosen to contrast the PAGE, not the accent fill. On
+       * a dark theme with a bright accent that renders near-white text on
+       * near-white (or near-black on near-black): the invisible text users
+       * report. Pairing each fill with its own foreground makes the readable
+       * result the default instead of something the model has to remember.
+       *
+       * These sit in @layer base deliberately. Any explicit text-* utility is
+       * in @layer utilities and therefore still wins, so an intentional colour
+       * choice is never overridden. The neutral surfaces (background, muted)
+       * are left out: --foreground is already guaranteed readable on those, and
+       * forcing --muted-foreground would wash out headings in muted panels.
+       */
+      @layer base {
+        .bg-card { color: var(--card-foreground); }
+        .bg-popover { color: var(--popover-foreground, var(--card-foreground)); }
+        .bg-primary { color: var(--primary-foreground); }
+        .bg-secondary { color: var(--secondary-foreground); }
+        .bg-accent { color: var(--accent-foreground, var(--foreground)); }
+        .bg-tertiary { color: var(--tertiary-foreground, var(--primary-foreground)); }
+        .bg-destructive { color: var(--destructive-foreground, var(--primary-foreground)); }
+      }
+      :root {
+        --background: #F7FAF8;
+        --foreground: #13231D;
+        --primary: #2563EB;
+        --primary-foreground: #FFFFFF;
+        --secondary: #E7F0FF;
+        --secondary-foreground: #13231D;
+        --tertiary: #65D46E;
+        --muted: #EDF3EF;
+        --muted-foreground: #63726A;
+        --accent: #DDF8B4;
+        --accent-foreground: #18321B;
+        --card: #FFFFFF;
+        --card-foreground: #13231D;
+        --destructive: #DC4A4A;
+        --border: #DCE6E0;
+        --input: #C9D8CF;
+        --ring: #2563EB;
+        --radius: 0.875rem;
+        --font-sans: Inter, sans-serif;
+        --font-heading: Inter, sans-serif;
+        --font-mono: JetBrains Mono, monospace;
+        --shadow-offset-x: 0;
+        --shadow-offset-y: 10;
+        --shadow-blur: 30;
+        --shadow-spread: -8;
+        --shadow-color: rgba(15, 23, 42, 0.12);
+        --tertiary-foreground: #102714;
+        --destructive-foreground: #141313;
+        --primary-text: #2563EB;
+        --secondary-text: #6C7381;
+        --tertiary-text: #00861F;
+        --accent-text: #647B3C;
+        --destructive-text: #CF3E40;
+        }
+    </style>
+    <style>
+      .brand-gradient { background-image: linear-gradient(135deg, var(--primary), var(--accent)); }
+      .shadow-theme {
+        box-shadow:
+          calc(var(--shadow-offset-x, 0) * 1px) calc(var(--shadow-offset-y, 10) * 1px)
+          calc(var(--shadow-blur, 30) * 1px) calc(var(--shadow-spread, -8) * 1px)
+          var(--shadow-color, rgba(15, 23, 42, 0.12));
+      }
+
+      /* Brand colours used as TEXT resolve to a legibility-adjusted variant.
+       *
+       * --primary and friends are tuned to look right as FILLS; painted as text
+       * on the page they are routinely too light — a #16A34A "+8.4%" on a white
+       * card measures 3.3:1. The --*-text tokens are the same hue and chroma
+       * with lightness nudged just far enough to clear AA on the page and card
+       * surfaces, so fills keep the exact brand colour while text becomes
+       * readable.
+       *
+       * This block is intentionally UNLAYERED: unlayered declarations outrank
+       * every cascade layer, so these beat Tailwind's own text-* utilities. The
+       * var() fallbacks leave documents that predate the derived tokens
+       * rendering exactly as before.
+       */
+      .text-primary { color: var(--primary-text, var(--primary)); }
+      .text-secondary { color: var(--secondary-text, var(--secondary)); }
+      .text-tertiary { color: var(--tertiary-text, var(--tertiary)); }
+      .text-accent { color: var(--accent-text, var(--accent)); }
+      .text-destructive { color: var(--destructive-text, var(--destructive)); }
+    </style>
+  <link id="theme-fonts" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+</head>
+  <body>
+<div class="min-h-screen w-full bg-background flex flex-col relative"><div class="flex flex-1"><aside class="hidden w-64 flex-col border-r border-border bg-card p-5 lg:flex"><div class="flex items-center gap-3"><div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground"><iconify-icon icon="lucide:zap" class="text-xl"></iconify-icon></div><span class="font-heading text-xl font-bold">PulseFit</span></div><p class="mt-2 pl-1 text-xs font-medium text-muted-foreground">OWNER OPERATIONS</p><nav class="mt-8 space-y-2 text-sm"><button data-owner-tab="overview" class="owner-tab flex w-full items-center gap-3 rounded-lg bg-secondary px-4 py-3 font-semibold text-secondary-foreground"><iconify-icon icon="lucide:layout-dashboard" class="text-lg text-primary"></iconify-icon>Overview</button><button data-owner-tab="members" class="owner-tab flex w-full items-center gap-3 rounded-lg px-4 py-3 text-muted-foreground"><iconify-icon icon="lucide:users" class="text-lg"></iconify-icon>Members</button><button data-owner-tab="performance" class="owner-tab flex w-full items-center gap-3 rounded-lg px-4 py-3 text-muted-foreground"><iconify-icon icon="lucide:chart-bar" class="text-lg"></iconify-icon>Performance</button><button data-owner-tab="memberships" class="owner-tab flex w-full items-center gap-3 rounded-lg px-4 py-3 text-muted-foreground"><iconify-icon icon="lucide:credit-card" class="text-lg"></iconify-icon>Memberships</button></nav><div class="mt-auto rounded-xl border border-border bg-background p-4"><p class="text-xs text-muted-foreground">CLUB STATUS</p><div class="mt-2 flex items-center gap-2 text-sm font-semibold"><span class="h-2 w-2 rounded-full bg-tertiary"></span>All systems live</div></div></aside><main class="flex-1 pb-20 lg:pb-8"><header class="flex items-center justify-between border-b border-border bg-card px-5 py-4 lg:px-8"><div><p class="text-sm text-muted-foreground">Downtown Club · Updated 9:42 AM</p><h1 class="mt-1 font-heading text-2xl font-bold">Club performance</h1></div><div class="flex items-center gap-3"><button class="hidden min-h-11 items-center gap-2 rounded-lg border border-border px-4 text-sm font-semibold md:flex"><iconify-icon icon="lucide:download"></iconify-icon>Export</button><img class="h-10 w-10 rounded-full object-cover" src="https://randomuser.me/api/portraits/men/32.jpg" alt="Jordan Lee, club owner"></div></header><div class="space-y-6 p-5 lg:p-8"><section data-owner-panel="overview" class="owner-panel space-y-6"><div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><article class="rounded-xl border border-border bg-card p-5"><p class="text-sm text-muted-foreground">Active members</p><p class="mt-5 font-heading text-3xl font-bold" id="activeMembersHolder">_</p><p class="mt-2 text-xs font-semibold text-tertiary" id="activeMembersGrowthHolder">_<span class="font-normal text-muted-foreground">vs last month</span></p></article><article class="rounded-xl border border-border bg-card p-5"><p class="text-sm text-muted-foreground">Month's revenue</p><p class="mt-5 font-heading text-3xl font-bold" id="monthlyRevenueHolder">_</p><p class="mt-2 text-xs font-semibold text-tertiary" id="monthlyRevenueGrowthHolder">_<span class="font-normal text-muted-foreground">year over year</span></p></article><article class="rounded-xl border border-border bg-card p-5"><p class="text-sm text-muted-foreground">Retention rate</p><p class="mt-5 font-heading text-3xl font-bold" id="retentionRateHolder">_</p><p class="mt-2 text-xs font-semibold text-tertiary" id="retentionRateDelHolder">_<span class="font-normal text-muted-foreground">this quarter</span></p></article><article class="rounded-xl border border-border bg-card p-5"><p class="text-sm text-muted-foreground">At-risk renewals</p><p class="mt-5 font-heading text-3xl font-bold">28</p><p class="mt-2 text-xs text-muted-foreground">Due in the next 14 days</p></article></div><div class="grid gap-6 xl:grid-cols-5"><article class="rounded-xl border border-border bg-card p-6 xl:col-span-3"><p class="text-sm font-medium text-muted-foreground">Revenue pulse</p><h2 class="mt-1 font-heading text-lg font-semibold">Year-over-year growth</h2><div class="mt-8 grid h-48 grid-cols-12 items-end gap-2"><div class="h-16 rounded-t bg-secondary"></div><div class="h-20 rounded-t bg-secondary"></div><div class="h-24 rounded-t bg-secondary"></div><div class="h-28 rounded-t bg-secondary"></div><div class="h-32 rounded-t bg-secondary"></div><div class="h-36 rounded-t bg-secondary"></div><div class="h-28 rounded-t bg-primary"></div><div class="h-36 rounded-t bg-primary"></div><div class="h-40 rounded-t bg-primary"></div><div class="h-36 rounded-t bg-primary"></div><div class="h-44 rounded-t bg-primary"></div><div class="h-48 rounded-t bg-primary"></div></div></article><article class="rounded-xl bg-primary p-6 text-primary-foreground xl:col-span-2"><p class="text-sm font-medium">Retention opportunity</p><h2 class="mt-2 text-balance font-heading text-2xl font-bold">23 members have not visited in 14 days.</h2><p class="mt-3 text-sm">Re-engage this group before their renewal window opens.</p><button data-owner-tab="memberships" class="mt-6 min-h-11 rounded-lg bg-card px-4 text-sm font-semibold text-primary">Create follow-up list</button></article></div><section aria-label="Member communications" class="grid gap-6 xl:grid-cols-2"><article class="rounded-xl border border-border bg-card p-6"><div class="flex items-start justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Events</p><h2 class="mt-1 font-heading text-lg font-semibold">Strength Foundations</h2></div><iconify-icon icon="lucide:calendar" class="text-2xl text-primary"></iconify-icon></div><p class="mt-3 text-sm text-muted-foreground">Saturday, 22 June · 9:00 AM · Studio B</p><div class="mt-5 flex items-center justify-between rounded-lg bg-muted px-4 py-3"><span class="text-sm font-semibold">18 registered</span><span class="text-xs text-muted-foreground">24 capacity</span></div><button id="owner_manage_events_btn" class="mt-5 min-h-11 w-full rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">Manage events</button></article><article class="rounded-xl border border-border bg-card p-6"><div class="flex items-start justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Offers &amp; promotions</p><h2 class="mt-1 font-heading text-lg font-semibold">Guest pass campaign</h2></div><iconify-icon icon="lucide:gift" class="text-2xl text-primary"></iconify-icon></div><p class="mt-3 text-sm text-muted-foreground">Available to Unlimited Plus members until 30 June.</p><div class="mt-5 h-2 overflow-hidden rounded-full bg-muted"><div class="h-full w-2/3 rounded-full bg-tertiary"></div></div><p class="mt-2 text-xs text-muted-foreground">64 passes claimed this month</p><button id="owner_manage_offers_btn" class="mt-4 min-h-11 w-full rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">Manage offers</button></article><article class="rounded-xl border border-border bg-card p-6"><div class="flex items-start justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Maintenance notice</p><h2 class="mt-1 font-heading text-lg font-semibold">Sauna servicing</h2></div><iconify-icon icon="lucide:tool-case" class="text-2xl text-primary"></iconify-icon></div><p class="mt-3 text-sm text-muted-foreground">25 June · 1:00–4:00 PM · Published to 1,284 members</p><span class="mt-5 inline-flex rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Live notice</span><button id="owner_manage_notices_btn" class="mt-4 min-h-11 w-full rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">Manage notices</button></article><article class="rounded-xl border border-border bg-card p-6"><div class="flex items-start justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Recommended diet charts</p><h2 class="mt-1 font-heading text-lg font-semibold">Member nutrition plans</h2></div><iconify-icon icon="lucide:utensils" class="text-2xl text-primary"></iconify-icon></div><p class="mt-3 text-sm text-muted-foreground">Create goal-based meal guidance and review the diet charts assigned to each member.</p><div class="mt-5 flex items-center justify-between rounded-lg bg-muted px-4 py-3"><span class="text-sm font-semibold">186 active charts</span><span class="text-xs text-muted-foreground">42 need review</span></div><div class="mt-5 grid gap-3 sm:grid-cols-2"><button id="owner_add_diet_chart_btn" class="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground"><iconify-icon icon="lucide:plus" class="mr-2 align-middle"></iconify-icon>Add diet chart</button><button id="owner_view_member_diet_charts_btn" class="min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground"><iconify-icon icon="lucide:eye" class="mr-2 align-middle"></iconify-icon>View member charts</button></div></article></section></section><section data-owner-panel="members" class="owner-panel hidden space-y-6"><div class="flex flex-wrap items-end justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Member directory</p><h2 class="mt-1 font-heading text-xl font-bold">Active user details</h2></div><button class="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground"><iconify-icon icon="lucide:plus" class="mr-2 align-middle"></iconify-icon>Add member note</button></div><div class="grid gap-4 sm:grid-cols-3"><article class="rounded-xl bg-secondary p-5"><div class="flex items-center justify-between"><p class="text-sm text-secondary-foreground">Checked in today</p><iconify-icon icon="lucide:activity" class="text-xl text-primary"></iconify-icon></div><p class="mt-4 font-heading text-3xl font-bold">318</p><p class="mt-2 text-xs text-secondary-foreground">+14% vs Tuesday</p></article><article class="rounded-xl bg-muted p-5"><div class="flex items-center justify-between"><p class="text-sm text-muted-foreground">New this month</p><iconify-icon icon="lucide:user-plus" class="text-xl text-primary"></iconify-icon></div><p class="mt-4 font-heading text-3xl font-bold">74</p><p class="mt-2 text-xs text-muted-foreground">58 completed onboarding</p></article><article class="rounded-xl bg-accent p-5"><div class="flex items-center justify-between"><p class="text-sm text-accent-foreground">At-risk members</p><iconify-icon icon="lucide:circle-alert" class="text-xl text-accent-foreground"></iconify-icon></div><p class="mt-4 font-heading text-3xl font-bold text-accent-foreground">23</p><p class="mt-2 text-xs text-accent-foreground">No visit in 14 days</p></article></div><div class="overflow-x-auto rounded-xl border border-border bg-card"><table class="w-full text-left text-sm"><thead class="bg-muted text-xs text-muted-foreground"><tr><th class="px-6 py-3">Member</th><th class="px-4 py-3">Plan</th><th class="px-4 py-3">Last visit</th><th class="px-6 py-3">Status</th></tr></thead><tbody><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Nina Patel</td><td class="px-4 py-4">Unlimited Plus</td><td class="px-4 py-4">Today, 7:10 AM</td><td class="px-6 py-4"><span class="rounded-full bg-accent px-2 py-1 text-xs font-semibold text-accent-foreground">Active</span></td></tr><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Ethan Brooks</td><td class="px-4 py-4">Weekend</td><td class="px-4 py-4">Yesterday</td><td class="px-6 py-4"><span class="rounded-full bg-accent px-2 py-1 text-xs font-semibold text-accent-foreground">Active</span></td></tr><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Sofia Martin</td><td class="px-4 py-4">Unlimited Plus</td><td class="px-4 py-4">16 Jun</td><td class="px-6 py-4"><span class="rounded-full bg-muted px-2 py-1 text-xs font-semibold text-muted-foreground">Follow up</span></td></tr></tbody></table></div></section><section data-owner-panel="performance" class="owner-panel hidden grid gap-6 xl:grid-cols-5"><article class="rounded-xl border border-border bg-card p-6 xl:col-span-3"><div class="flex items-start justify-between"><div><p class="text-sm font-medium text-muted-foreground">Member activity</p><h2 class="mt-1 font-heading text-xl font-bold">Visits across the club</h2></div><iconify-icon icon="lucide:chart-bar" class="text-3xl text-primary"></iconify-icon></div><div class="mt-6 space-y-5"><div><div class="mb-2 flex justify-between text-sm"><span>Today</span><span class="font-semibold">318 visits</span></div><div class="h-3 overflow-hidden rounded-full bg-muted"><div class="h-full w-5/6 rounded-full bg-primary"></div></div></div><div><div class="mb-2 flex justify-between text-sm"><span>Last 7 days</span><span class="font-semibold">1,942 visits</span></div><div class="h-3 overflow-hidden rounded-full bg-muted"><div class="h-full w-3/4 rounded-full bg-tertiary"></div></div></div><div><div class="mb-2 flex justify-between text-sm"><span>3 months</span><span class="font-semibold">18,604 visits</span></div><div class="h-3 overflow-hidden rounded-full bg-muted"><div class="h-full w-2/3 rounded-full bg-primary"></div></div></div><div><div class="mb-2 flex justify-between text-sm"><span>6 months</span><span class="font-semibold">36,120 visits</span></div><div class="h-3 overflow-hidden rounded-full bg-muted"><div class="h-full w-1/2 rounded-full bg-secondary"></div></div></div></div></article><article class="rounded-xl bg-primary p-6 text-primary-foreground xl:col-span-2"><iconify-icon icon="lucide:trending-up" class="text-3xl"></iconify-icon><p class="mt-5 text-sm font-medium">Comparison</p><h2 class="mt-1 font-heading text-lg font-semibold">YOY revenue</h2><p class="mt-5 font-heading text-4xl font-bold">12.7%</p><p class="mt-2 text-sm">Revenue growth against June last year.</p><button class="mt-6 min-h-11 rounded-lg bg-card px-4 text-sm font-semibold text-primary">Export performance</button></article></section><section data-owner-panel="memberships" class="owner-panel hidden space-y-6"><div class="flex flex-wrap items-center justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Renewal follow-up</p><h2 class="mt-1 font-heading text-xl font-bold">Memberships expiring soon</h2></div><button class="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground">Schedule outreach</button></div><div class="overflow-x-auto rounded-xl border border-border bg-card"><table class="w-full text-left text-sm"><thead class="bg-muted text-xs text-muted-foreground"><tr><th class="px-6 py-3">Member</th><th class="px-4 py-3">Plan</th><th class="px-4 py-3">Expires</th><th class="px-6 py-3 text-right">Action</th></tr></thead><tbody><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Nina Patel</td><td class="px-4 py-4">Unlimited Plus</td><td class="px-4 py-4">In 3 days</td><td class="px-6 py-4 text-right"><button class="font-semibold text-primary">Follow up</button></td></tr><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Ethan Brooks</td><td class="px-4 py-4">Weekend</td><td class="px-4 py-4">In 5 days</td><td class="px-6 py-4 text-right"><button class="font-semibold text-primary">Follow up</button></td></tr><tr class="border-t border-border"><td class="px-6 py-4 font-semibold">Sofia Martin</td><td class="px-4 py-4">Unlimited Plus</td><td class="px-4 py-4">In 7 days</td><td class="px-6 py-4 text-right"><button class="font-semibold text-primary">Follow up</button></td></tr></tbody></table></div><button class="mt-6 flex w-full min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground" id="logout-btn">
+  Sign Out
+  <iconify-icon icon="lucide:log-out"></iconify-icon>
+</button></section>
+</div></main></div><nav class="absolute bottom-0 left-0 right-0 flex justify-around border-t border-border bg-card px-3 py-2 lg:hidden"><button data-owner-tab="overview" class="owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs font-semibold text-primary"><iconify-icon icon="lucide:layout-dashboard" class="text-lg"></iconify-icon>Overview</button><button data-owner-tab="members" class="owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs text-muted-foreground"><iconify-icon icon="lucide:users" class="text-lg"></iconify-icon>Members</button><button data-owner-tab="performance" class="owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs text-primary-foreground"><iconify-icon icon="lucide:chart-bar" class="text-lg"></iconify-icon>Metrics</button><button data-owner-tab="memberships" class="owner-tab flex min-h-11 flex-col items-center justify-center gap-1 text-xs text-primary-foreground"><iconify-icon icon="lucide:credit-card" class="text-lg"></iconify-icon>Plans</button></nav><!-- Interactive control reference guide: %owner_overview_tab_btn% : opens Overview; %owner_members_tab_btn% : opens member details; %owner_performance_tab_btn% : opens performance metrics; %owner_memberships_tab_btn% : opens renewal follow-up; %owner_export_btn% : exports club data; %owner_follow_up_list_btn% : creates an at-risk member list; %owner_add_member_note_btn% : adds a member note; %owner_export_performance_btn% : exports performance data; %owner_schedule_outreach_btn% : schedules renewal outreach; %owner_follow_up_btn% : starts member follow-up. Duplicate responsive tab controls receive unique location suffixes. --><!--<script>(function(){var counts={};document.querySelectorAll('button').forEach(function(el){if(el.id){return}var key=el.getAttribute('data-owner-tab')?'owner_'+el.getAttribute('data-owner-tab')+'_tab_btn':('owner_'+(el.textContent||'control').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')+'_btn');counts[key]=(counts[key]||0)+1;el.id=key+(counts[key]>1?'_'+counts[key]:'')});var memberButton=document.querySelector('[data-owner-panel="members"] button');if(memberButton){memberButton.id='owner_add_member_account_btn';memberButton.innerHTML='<iconify-icon icon="lucide:user-plus" class="mr-2 align-middle"></iconify-icon>Add member account'}var membershipsPanel=document.querySelector('[data-owner-panel="memberships"]');if(membershipsPanel){var invoice=document.createElement('article');invoice.id='owner_previous_invoice_div';invoice.className='rounded-xl border border-border bg-card p-6';invoice.innerHTML='<div class="flex flex-wrap items-start justify-between gap-4"><div><p class="text-sm font-medium text-muted-foreground">Previous invoice</p><h3 class="mt-1 font-heading text-lg font-semibold">June membership billing</h3><p class="mt-2 text-sm text-muted-foreground">Invoice INV-2024-0618 · Issued 1 June 2024</p></div><span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Paid</span></div><div class="mt-5 flex flex-wrap items-end justify-between gap-4 border-t border-border pt-4"><div><p class="text-xs text-muted-foreground">Amount received</p><p class="mt-1 font-heading text-2xl font-bold">$76,920.00</p></div><button id="owner_view_previous_invoice_btn" class="min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground"><iconify-icon icon="lucide:eye" class="mr-2 align-middle"></iconify-icon>View invoice</button></div>';membershipsPanel.appendChild(invoice)}function selectOwnerTab(tab){document.querySelectorAll('.owner-panel').forEach(function(panel){var panelTab=panel.getAttribute('data-owner-panel');panel.classList.toggle('hidden',panelTab!=='overview'&&panelTab!==tab)});document.querySelectorAll('.owner-tab').forEach(function(item){var active=item.getAttribute('data-owner-tab')===tab;item.classList.remove('bg-primary','bg-secondary','text-primary-foreground','text-primary');item.classList.add('text-muted-foreground');item.classList.toggle('font-semibold',active);item.querySelectorAll('iconify-icon').forEach(function(icon){icon.classList.toggle('text-primary',active)})})}document.querySelectorAll('.owner-tab').forEach(function(button){button.addEventListener('click',function(){selectOwnerTab(button.getAttribute('data-owner-tab'))})});selectOwnerTab('overview')})();</script>--><!-- %owner_add_member_account_btn% : creates a new gym member account; %owner_previous_invoice_div% : displays the most recent paid club invoice; %owner_view_previous_invoice_btn% : opens the previous invoice. --></div>
+<script src="owner_dashboard.js"></script></body></html>

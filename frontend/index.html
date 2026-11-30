@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Screen</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&family=Poppins:wght@100..900&family=Fira+Code:wght@300..700&family=Plus+Jakarta+Sans:wght@200;300;400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link id="theme-fonts" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://code.iconify.design/iconify-icon/3.0.0/iconify-icon.min.js"></script>
+    <script type="module" src="login.js"></script>
+    <style type="text/tailwindcss">
+      @theme inline {
+        --color-background: var(--background);
+        --color-foreground: var(--foreground);
+        --color-primary: var(--primary);
+        --color-primary-foreground: var(--primary-foreground);
+        --color-secondary: var(--secondary);
+        --color-secondary-foreground: var(--secondary-foreground);
+        --color-tertiary: var(--tertiary);
+        --color-tertiary-foreground: var(--tertiary-foreground);
+        --color-muted: var(--muted);
+        --color-muted-foreground: var(--muted-foreground);
+        --color-accent: var(--accent);
+        --color-accent-foreground: var(--accent-foreground);
+        --color-destructive: var(--destructive);
+        --color-destructive-foreground: var(--destructive-foreground);
+        --color-card: var(--card);
+        --color-card-foreground: var(--card-foreground);
+        --color-popover: var(--popover);
+        --color-popover-foreground: var(--popover-foreground);
+        --color-border: var(--border);
+        --color-input: var(--input);
+        --color-ring: var(--ring);
+        --radius-sm: calc(var(--radius) - 4px);
+        --radius-md: calc(var(--radius) - 2px);
+        --radius-lg: var(--radius);
+        --font-family-sans: var(--font-sans);
+        --font-family-heading: var(--font-heading);
+        --font-family-mono: var(--font-mono);
+        /* Tailwind v4's font namespace is --font-*, NOT --font-family-*.
+         *
+         * Without this line the font-heading utility does not exist at all,
+         * so every h1–h6 the design prompt mandates (font-heading) silently
+         * inherited the body's font-sans. A user could set --font-heading a
+         * dozen times, watch the tool report success, and never see the
+         * typeface change — the "font applied but not reflected" report.
+         *
+         * font-sans and font-mono are Tailwind built-ins and already read
+         * :root, which is why only headings were broken. The fallback chain
+         * keeps themes that never set a heading font rendering the body face
+         * instead of nothing. */
+        --font-heading: var(--font-heading, var(--font-sans, ui-sans-serif, system-ui, sans-serif));
+      }
+
+      /* Every filled surface carries its own text colour.
+       *
+       * Without this, <div class="bg-accent"> inherits --foreground from
+       * <html> — a colour chosen to contrast the PAGE, not the accent fill. On
+       * a dark theme with a bright accent that renders near-white text on
+       * near-white (or near-black on near-black): the invisible text users
+       * report. Pairing each fill with its own foreground makes the readable
+       * result the default instead of something the model has to remember.
+       *
+       * These sit in @layer base deliberately. Any explicit text-* utility is
+       * in @layer utilities and therefore still wins, so an intentional colour
+       * choice is never overridden. The neutral surfaces (background, muted)
+       * are left out: --foreground is already guaranteed readable on those, and
+       * forcing --muted-foreground would wash out headings in muted panels.
+       */
+      @layer base {
+        .bg-card { color: var(--card-foreground); }
+        .bg-popover { color: var(--popover-foreground, var(--card-foreground)); }
+        .bg-primary { color: var(--primary-foreground); }
+        .bg-secondary { color: var(--secondary-foreground); }
+        .bg-accent { color: var(--accent-foreground, var(--foreground)); }
+        .bg-tertiary { color: var(--tertiary-foreground, var(--primary-foreground)); }
+        .bg-destructive { color: var(--destructive-foreground, var(--primary-foreground)); }
+      }
+      :root {
+        --background: #F7FAF8;
+        --foreground: #13231D;
+        --primary: #2563EB;
+        --primary-foreground: #FFFFFF;
+        --secondary: #E7F0FF;
+        --secondary-foreground: #13231D;
+        --tertiary: #65D46E;
+        --muted: #EDF3EF;
+        --muted-foreground: #63726A;
+        --accent: #DDF8B4;
+        --accent-foreground: #18321B;
+        --card: #FFFFFF;
+        --card-foreground: #13231D;
+        --destructive: #DC4A4A;
+        --border: #DCE6E0;
+        --input: #C9D8CF;
+        --ring: #2563EB;
+        --radius: 0.875rem;
+        --font-sans: Inter, sans-serif;
+        --font-heading: Inter, sans-serif;
+        --font-mono: JetBrains Mono, monospace;
+        --shadow-offset-x: 0;
+        --shadow-offset-y: 10;
+        --shadow-blur: 30;
+        --shadow-spread: -8;
+        --shadow-color: rgba(15, 23, 42, 0.12);
+        --tertiary-foreground: #102714;
+        --destructive-foreground: #141313;
+        --primary-text: #2563EB;
+        --secondary-text: #6C7381;
+        --tertiary-text: #00861F;
+        --accent-text: #647B3C;
+        --destructive-text: #CF3E40;
+        }
+    </style>
+    <style>
+      .brand-gradient { background-image: linear-gradient(135deg, var(--primary), var(--accent)); }
+      .shadow-theme {
+        box-shadow:
+          calc(var(--shadow-offset-x, 0) * 1px) calc(var(--shadow-offset-y, 10) * 1px)
+          calc(var(--shadow-blur, 30) * 1px) calc(var(--shadow-spread, -8) * 1px)
+          var(--shadow-color, rgba(15, 23, 42, 0.12));
+      }
+
+      /* Brand colours used as TEXT resolve to a legibility-adjusted variant.
+       *
+       * --primary and friends are tuned to look right as FILLS; painted as text
+       * on the page they are routinely too light — a #16A34A "+8.4%" on a white
+       * card measures 3.3:1. The --*-text tokens are the same hue and chroma
+       * with lightness nudged just far enough to clear AA on the page and card
+       * surfaces, so fills keep the exact brand colour while text becomes
+       * readable.
+       *
+       * This block is intentionally UNLAYERED: unlayered declarations outrank
+       * every cascade layer, so these beat Tailwind's own text-* utilities. The
+       * var() fallbacks leave documents that predate the derived tokens
+       * rendering exactly as before.
+       */
+      .text-primary { color: var(--primary-text, var(--primary)); }
+      .text-secondary { color: var(--secondary-text, var(--secondary)); }
+      .text-tertiary { color: var(--tertiary-text, var(--tertiary)); }
+      .text-accent { color: var(--accent-text, var(--accent)); }
+      .text-destructive { color: var(--destructive-text, var(--destructive)); }
+    </style>
+  </head>
+  <body>
+<div class="min-h-screen w-full bg-background flex flex-col relative"><header class="flex items-center justify-between px-6 py-5 lg:px-10"><div class="flex items-center gap-3"><div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-md"><iconify-icon icon="lucide:zap" class="text-xl"></iconify-icon></div><span class="font-heading text-xl font-bold">PulseFit</span></div><div class="hidden items-center gap-2 text-sm text-muted-foreground md:flex"><span class="h-2 w-2 rounded-full bg-tertiary"></span>Club platform</div></header><main class="flex flex-1 items-center justify-center px-5 pb-10"><section class="grid w-full max-w-5xl overflow-hidden rounded-xl border border-border bg-card shadow-md lg:grid-cols-2"><div class="flex flex-col justify-between bg-primary p-8 text-primary-foreground lg:p-12"><div><div class="mb-8 flex h-11 w-11 items-center justify-center rounded-xl bg-card text-primary"><iconify-icon icon="lucide:activity" class="text-2xl"></iconify-icon></div><p class="text-sm font-semibold uppercase tracking-widest">Your club, in motion</p><h1 class="mt-4 max-w-md text-balance font-heading text-3xl font-bold leading-tight">Train smarter. Stay connected. Keep your momentum.</h1><p class="mt-4 max-w-md text-pretty text-sm leading-6 text-primary-foreground">Check in, follow your attendance, and manage your membership from one trusted place.</p></div><div class="mt-10 grid grid-cols-3 gap-3"><div class="rounded-lg bg-card p-3 text-card-foreground"><p class="font-heading text-xl font-bold">24/7</p><p class="text-xs text-muted-foreground">access</p></div><div class="rounded-lg bg-card p-3 text-card-foreground"><p class="font-heading text-xl font-bold">13 mo</p><p class="text-xs text-muted-foreground">history</p></div><div class="rounded-lg bg-card p-3 text-card-foreground"><p class="font-heading text-xl font-bold">1 tap</p><p class="text-xs text-muted-foreground">check-in</p></div></div></div><div class="p-7 lg:p-12"><div class="mb-8"><p class="text-sm font-medium text-primary">Welcome back</p><h2 class="mt-2 font-heading text-2xl font-bold">Sign in to PulseFit</h2><p class="mt-2 text-sm text-muted-foreground">Use your club account to continue.</p></div><form class="space-y-5"><div><label class="mb-2 block text-sm font-medium">Email address</label><div class="flex items-center gap-3 rounded-lg border border-input bg-background px-4 py-3"><iconify-icon icon="lucide:mail" class="text-lg text-muted-foreground"></iconify-icon><input class="w-full bg-transparent text-sm outline-none" type="email" placeholder="you@pulsefit.club" /></div></div><div><label class="mb-2 block text-sm font-medium">Password</label><div class="flex items-center gap-3 rounded-lg border border-input bg-background px-4 py-3"><iconify-icon icon="lucide:lock" class="text-lg text-muted-foreground"></iconify-icon><input class="w-full bg-transparent text-sm outline-none" type="password" placeholder="Enter your password" /></div></div><div class="flex items-center justify-between text-sm"><label class="flex items-center gap-2 text-muted-foreground"><input type="checkbox" class="h-4 w-4 rounded border-input" />Remember me</label><button class="font-medium text-primary" type="button">Forgot password?</button></div><button data-uxm-link="Member Dashboard" class="min-h-11 w-full rounded-lg bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground shadow-md" type="button">Sign in to your account <iconify-icon icon="lucide:arrow-right" class="ml-2 align-middle"></iconify-icon></button></form><div class="my-6 flex items-center gap-3 text-xs text-muted-foreground"><span class="h-px flex-1 bg-border"></span>or choose your workspace<span class="h-px flex-1 bg-border"></span></div><div class="grid gap-3 sm:grid-cols-2"><button data-uxm-link="Owner Dashboard" class="min-h-11 rounded-lg border border-border bg-card px-4 py-3 text-sm font-semibold" type="button"><iconify-icon icon="lucide:layout-dashboard" class="mr-2 text-primary"></iconify-icon>Owner console</button><button data-uxm-link="Reception Kiosk" class="min-h-11 rounded-lg border border-border bg-card px-4 py-3 text-sm font-semibold" type="button"><iconify-icon icon="lucide:monitor" class="mr-2 text-primary"></iconify-icon>Reception kiosk</button></div></div></section></main></div>
+</body></html>
