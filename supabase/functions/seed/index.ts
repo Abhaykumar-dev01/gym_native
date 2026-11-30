@@ -354,7 +354,7 @@ async function seedInitialData(db: Db) {
         joined_at: joinedDate.toISOString(),
         last_checkin_at: nowStr,
         auth: { failed_attempts: 0, password_hash: memberPasswordHash },
-        fitness_profile: { goal: "Strength & Conditioning", height_cm: 168, weight_kg: 62 },
+        fitness_profile: { goal: "Strength & Conditioning", height_cm: 168, weight_kg: 62, date_of_birth: "1998-05-14" },
       })
       .select("_id")
       .single();
@@ -514,7 +514,7 @@ async function seedInitialData(db: Db) {
         joined_at: new Date(now.getFullYear(), now.getMonth() - 11, 10).toISOString(),
         last_checkin_at: lastCheckin.toISOString(),
         auth: { failed_attempts: 0, password_hash: pwHash },
-        fitness_profile: { goal: "Weight Loss", height_cm: 175, weight_kg: 82 },
+        fitness_profile: { goal: "Weight Loss", height_cm: 175, weight_kg: 82, date_of_birth: "2001-09-02" },
       })
       .select("_id")
       .single();

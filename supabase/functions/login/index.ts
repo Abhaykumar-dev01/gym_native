@@ -30,6 +30,25 @@
 //     profiles.must_change_password for that user. 200 { ok: true }.
 //     New passwords must be at least 8 characters.
 //
+// POST /functions/v1/login  { action: 'forgot-password', phone, date_of_birth }
+//   * Anonymous. Finds the member by phone hash, compares the supplied
+//     DOB against members.fitness_profile.date_of_birth (strict
+//     YYYY-MM-DD string compare), and on a match returns a stateless
+//     HMAC reset token: 200 { reset_token, expires_in_seconds: 900 }
+//     (15 min; see _shared/login_flow.ts for the token format and the
+//     signing key). On ANY mismatch — unknown phone, wrong DOB, or
+//     malformed DOB — ONE generic 400 "No member matches that phone
+//     number and date of birth." that never says which field was wrong.
+//     Rate-limited per IP under purpose 'forgot-password' (5 failed
+//     attempts / 15 min -> 429); only mismatches are recorded.
+//
+// POST /functions/v1/login  { action: 'reset-password', token, new_password }
+//   * Anonymous. Verifies the HMAC token + expiry (generic 400
+//     "Invalid or expired reset token." when malformed, expired, or
+//     tampered), updates the Auth password via the admin client, and
+//     clears profiles.must_change_password. 200 { ok: true }. New
+//     passwords must be at least 8 characters.
+//
 // The flow itself lives in _shared/login_flow.ts (unit-testable without
 // importing this handler module). No request bodies, phones, passwords,
 // tokens, or keys are ever logged.
@@ -37,7 +56,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError, errorResponse, handleOptions, ok, parseJsonBody } from "../_shared/http.ts";
 import { getCallerProfile, getClientIp } from "../_shared/auth.ts";
-import { processChangePassword, processLogin } from "../_shared/login_flow.ts";
+import { processChangePassword, processForgotPassword, processLogin, processResetPassword } from "../_shared/login_flow.ts";
 import { recordAudit } from "../_shared/audit.ts";
 import { getAnonClient, getServiceClient } from "../_shared/supabase.ts";
 
@@ -60,6 +79,25 @@ Deno.serve(async (req: Request) => {
       const profile = await getCallerProfile(req);
       userId = profile.id;
       const result = await processChangePassword(service, profile.id, body.new_password);
+      await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
+      return ok(req, result, 200);
+    }
+
+    if (body.action === "forgot-password") {
+      code = "forgot-password";
+      const result = await processForgotPassword(
+        service,
+        body.phone,
+        body.date_of_birth,
+        getClientIp(req),
+      );
+      await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
+      return ok(req, result, 200);
+    }
+
+    if (body.action === "reset-password") {
+      code = "reset-password";
+      const result = await processResetPassword(service, body.token, body.new_password);
       await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
       return ok(req, result, 200);
     }

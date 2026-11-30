@@ -17,8 +17,9 @@
 //     (see supabase/migrations/005_login_attempts.sql — columns ip,
 //     email, purpose, attempted_at; RLS enabled with no policies, so
 //     only the service_role Edge Functions can read/write it).
-//     Rows carry a `purpose` ('login' | 'qr-checkin' | 'guest-checkin'),
-//     so each anonymous flow has its own 5/15-min/IP bucket.
+//     Rows carry a `purpose` ('login' | 'qr-checkin' | 'guest-checkin' |
+//     'forgot-password'), so each anonymous flow has its own
+//     5/15-min/IP bucket.
 //   * 5 failed attempts / 15 minutes / IP; the 6th attempt is rejected
 //     with 429 and 'Too many login attempts. Please try again in 15 minutes.'
 //     (same message as the Express limiter). retryAfterMs is the time
@@ -146,7 +147,7 @@ export const LOGIN_RATE_LIMIT_MAX = 5;
 export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
 /** Rate-limit purposes stored in login_attempts.purpose (one bucket per flow). */
-export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin";
+export type RateLimitPurpose = "login" | "qr-checkin" | "guest-checkin" | "forgot-password";
 
 /**
  * Client IP, least-spoofable first: cf-connecting-ip / x-real-ip are set

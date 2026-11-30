@@ -93,6 +93,13 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
     userType: "staff",
     permission: "can_manage_billing",
     handler: async (db, params, profile) => {
+      const fitnessProfile: Record<string, unknown> = {
+        goal: params.goal ? String(params.goal).trim() : "General Fitness",
+      };
+      if (params.date_of_birth !== undefined && params.date_of_birth !== null &&
+        String(params.date_of_birth).trim() !== "") {
+        fitnessProfile.date_of_birth = String(params.date_of_birth).trim();
+      }
       const cleanData = {
         full_name: String(params.full_name || "").trim(),
         email: String(params.email || "").trim().toLowerCase(),
@@ -101,13 +108,15 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
         plan_id: String(params.plan_id || ""),
         home_branch_id: String(params.home_branch_id || ""),
         payment_mode: String(params.payment_mode || "UPI"),
-        fitness_profile: {
-          goal: params.goal ? String(params.goal).trim() : "General Fitness",
-        },
+        fitness_profile: fitnessProfile,
         created_by: profile ? callerEntityId(profile) : null,
       };
-      if (!cleanData.full_name || !cleanData.email || cleanData.phone.length < 4 || !cleanData.password) {
-        throw err400("Full name, email, valid phone number, and password are required.");
+      // OTP: no password supplied (the owner form leaves it blank and the
+      // frontend deletes the blank field) -> createMemberWithMembership
+      // generates a 6-digit OTP server-side and uses it as the temporary
+      // Auth password. A supplied password is used as before.
+      if (!cleanData.full_name || !cleanData.email || cleanData.phone.length < 4) {
+        throw err400("Full name, email, and valid phone number are required.");
       }
       if (!isValidUuid(cleanData.plan_id) || !isValidUuid(cleanData.home_branch_id)) {
         throw err400("Valid plan_id and home_branch_id are required.");
@@ -275,6 +284,7 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
         goal: params.goal,
         height_cm: params.height_cm,
         weight_kg: params.weight_kg,
+        date_of_birth: params.date_of_birth,
       }),
   },
 

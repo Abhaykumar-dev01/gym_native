@@ -399,6 +399,44 @@
     return res;
   }
 
+  // Forgot password via phone + date of birth (no email involved).
+  // Anonymous call: the user has no session in this flow. The login
+  // Edge Function verifies phone + date_of_birth against the member's
+  // fitness_profile and, on a match, returns
+  // {reset_token, expires_in_seconds}. The token is short-lived
+  // (15 minutes) and stateless — replayable within its window, like
+  // the invoice link (see login_flow.ts); login.js hands it to
+  // resetPassword() below. On a
+  // non-match the function returns a generic error — this wrapper does
+  // not distinguish which field was wrong, and neither does the UI.
+  async function forgotPassword(phone, dateOfBirth) {
+    requireClient();
+    var res = await api('/functions/v1/login', {
+      method: 'POST',
+      body: { action: 'forgot-password', phone: phone, date_of_birth: dateOfBirth },
+      anon: true
+    });
+    if (res && res.ok === false) throw new Error(res.error || 'Could not verify those details.');
+    if (!res || !res.reset_token) throw new Error('Could not verify those details.');
+    return res;
+  }
+
+  // Complete a phone + DOB password reset. Anonymous call: exchanges
+  // the single-use reset_token from forgotPassword() for a new
+  // password. 200 returns {ok: true}. The caller (login.js) does NOT
+  // create a session from this — the user signs in afterwards with the
+  // new password.
+  async function resetPassword(token, newPassword) {
+    requireClient();
+    var res = await api('/functions/v1/login', {
+      method: 'POST',
+      body: { action: 'reset-password', token: token, new_password: newPassword },
+      anon: true
+    });
+    if (res && res.ok === false) throw new Error(res.error || 'Could not reset password.');
+    return res;
+  }
+
   // H7: fetch the signed-in user's own profiles row (the own-row SELECT
   // policy permits this; no other member's row is readable). Returns
   // {must_change_password, ...} or null when there is no session, no
@@ -579,6 +617,8 @@
     currentUser: currentUser,
     signIn: signIn,
     changePassword: changePassword,
+    forgotPassword: forgotPassword,
+    resetPassword: resetPassword,
     fetchProfile: fetchProfile,
     mustChangePassword: mustChangePassword,
     signOut: signOut,

@@ -172,9 +172,14 @@
                 <input type="number" name="height_cm" min="100" max="250" value="${fp.height_cm || 170}"
                   class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
               </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-muted-foreground">Weight (kg)</label>
+                <input type="number" step="0.1" name="weight_kg" min="30" max="250" value="${fp.weight_kg || 65}"
+                  class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
+              </div>
               <div>
-                <label class="mb-1 block text-xs font-medium text-muted-foreground">Weight (kg)</label>
-                <input type="number" step="0.1" name="weight_kg" min="30" max="250" value="${fp.weight_kg || 65}"
+                <label class="mb-1 block text-xs font-medium text-muted-foreground">Date of Birth</label>
+                <input type="date" name="date_of_birth" value="${(fp.date_of_birth || '').slice(0, 10)}"
                   class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
               </div>
             </div>
@@ -212,7 +217,8 @@
             phone: fd.get('phone'),
             goal: fd.get('goal'),
             height_cm: Number(fd.get('height_cm')),
-            weight_kg: Number(fd.get('weight_kg'))
+            weight_kg: Number(fd.get('weight_kg')),
+            date_of_birth: fd.get('date_of_birth') || undefined
           });
           closeModal();
           await this.loadPortalData();
@@ -833,11 +839,14 @@
         });
       }
 
-      // 7. Sign Out -> REST POST /api/auth/logout
+      // 7. Sign Out -> window.PulseFit.signOut() + redirect to sign-in.
+      // (Was the legacy REST POST /api/auth/logout via callRest; the
+      // button is the last element of the profile panel, id
+      // member_sign_out_btn in member_dashboard.html.)
       const signOutBtn = getBtn('Sign Out');
       if (signOutBtn) {
         signOutBtn.addEventListener('click', async () => {
-          await this.callRest('/auth/logout', { method: 'POST' }).catch(() => {});
+          await window.PulseFit.signOut().catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
           window.location.replace('./index.html');
         });

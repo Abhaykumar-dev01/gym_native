@@ -14,19 +14,21 @@ import { ApiError } from "./http.ts";
 import {
   assertLoginRateLimit,
   checkLoginRateLimit,
+  checkRateLimit,
   getProfileByAuthUserId,
   isLocked,
   lockoutMessage,
   recordLoginAttempt,
   recordMemberFailedLogin,
   recordProviderFailedLogin,
+  recordRateLimitAttempt,
   resetMemberLockout,
   resetProviderLockout,
   setMustChangePassword,
   type MemberAuthRow,
   type ProviderAuthRow,
 } from "./auth.ts";
-import { sha256Hex } from "./crypto.ts";
+import { getInvoiceSigningKey, hmacSha256Hex, sha256Hex, timingSafeEqual } from "./crypto.ts";
 
 export const GENERIC_LOGIN_ERROR = "Invalid email or password.";
 
@@ -149,6 +151,181 @@ export async function processChangePassword(
   });
   if (error) throw new ApiError(error.message, 500);
   // H7: the forced change is done — clear the flag (best-effort, never throws).
+  await setMustChangePassword(service, authUserId, false);
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Forgot-password + reset-password (member self-service recovery).
+//
+// The recovery credential is the member's date of birth, stored in
+// members.fitness_profile.date_of_birth ("YYYY-MM-DD", validated by
+// validateDateOfBirth at registration / profile update). No email is
+// involved — members are reached on WhatsApp, not email — and no new
+// table or migration is needed: the reset token is STATELESS, an HMAC
+// over the member id + expiry, exactly like the invoice-view link
+// (same signing key: INVOICE_LINK_SECRET when set, else ENCRYPTION_KEY
+// — see getInvoiceSigningKey in crypto.ts; no dedicated RESET_TOKEN_SECRET
+// was introduced, so there is no new secret to provision, and rotating
+// the invoice key also rotates reset tokens).
+//
+// Token format: `<member_uuid>.<exp_unix>.<hmac_hex>` where
+//   hmac = HMAC-SHA-256(key, "pwd-reset:<member_uuid>.<exp_unix>").
+// The "pwd-reset:" domain prefix keeps a reset token from ever verifying
+// as an invoice link (or vice versa) even though they share a key.
+// TTL is 15 minutes (900 s). There is no server-side revocation list:
+// a token dies when it expires, but within its 15-min window it CAN
+// be replayed to set another password — the window is short and the
+// token is only ever returned to a caller who already proved phone +
+// DOB, so this matches the invoice-link risk model (same trade-off).
+//
+// Forgot-password is rate-limited per IP under purpose
+// 'forgot-password' (5 failed attempts / 15 min / IP, same bucket shape
+// as login): ONLY mismatches are recorded, so a legitimate member who
+// types their DOB right is never throttled. Unknown phone, wrong DOB,
+// and malformed DOB all return the SAME generic 400 — the caller never
+// learns which field was wrong, and no member row is confirmed to exist.
+// ---------------------------------------------------------------------------
+
+/** Reset-token lifetime in seconds (15 minutes). */
+export const RESET_TOKEN_TTL_SECONDS = 900;
+
+/** The single generic error for every forgot-password mismatch (no oracle). */
+export const GENERIC_FORGOT_PASSWORD_ERROR =
+  "No member matches that phone number and date of birth.";
+
+/** Issue a stateless password-reset token for a member id. */
+export async function issuePasswordResetToken(
+  memberId: string,
+  ttlSeconds: number = RESET_TOKEN_TTL_SECONDS,
+): Promise<string> {
+  const key = getInvoiceSigningKey();
+  if (!key) {
+    throw new Error("No reset-token signing key configured (INVOICE_LINK_SECRET or ENCRYPTION_KEY).");
+  }
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const sig = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}`);
+  return `${memberId}.${exp}.${sig}`;
+}
+
+/**
+ * Verify a reset token. Returns the member id, or throws a generic
+ * ApiError 400 for a malformed, expired, or tampered token (the
+ * signature is compared with timingSafeEqual, never `===`).
+ */
+export async function verifyPasswordResetToken(tokenInput: unknown): Promise<string> {
+  const token = String(tokenInput ?? "").trim();
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  const [memberId, expStr, sig] = parts;
+  const exp = Number(expStr);
+  if (!memberId || !Number.isInteger(exp) || !/^[0-9a-f]{64}$/.test(sig)) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  if (Math.floor(Date.now() / 1000) > exp) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  const key = getInvoiceSigningKey();
+  if (!key) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  const expected = await hmacSha256Hex(key, `pwd-reset:${memberId}.${exp}`);
+  if (!(await timingSafeEqual(sig, expected))) {
+    throw new ApiError("Invalid or expired reset token.", 400);
+  }
+  return memberId;
+}
+
+/**
+ * Forgot-password flow (exported for tests). POST { phone, date_of_birth }
+ * -> 200 { reset_token, expires_in_seconds: 900 } on a phone+DOB match,
+ * else ONE generic 400 that never says which field was wrong. Only
+ * mismatches consume the per-IP rate-limit budget.
+ */
+export async function processForgotPassword(
+  service: SupabaseClient,
+  phoneInput: unknown,
+  dateOfBirthInput: unknown,
+  ip: string,
+): Promise<{ reset_token: string; expires_in_seconds: number }> {
+  // Per-IP rate limit, own 'forgot-password' bucket (5 / 15 min).
+  const rate = await checkRateLimit(service, ip, "forgot-password");
+  if (!rate.allowed) {
+    throw new ApiError(
+      "Too many password-reset attempts. Please try again in 15 minutes.",
+      429,
+      { retry_after_ms: rate.retryAfterMs },
+    );
+  }
+
+  // Record one failed forgot-password attempt for this IP, then throw
+  // the single generic error. Only failures are recorded (a correct
+  // request is never throttled). No email is stored with the row — the
+  // phone is not an identity here.
+  const fail = async (): Promise<never> => {
+    await recordRateLimitAttempt(service, ip, "forgot-password");
+    throw new ApiError(GENERIC_FORGOT_PASSWORD_ERROR, 400);
+  };
+
+  // Phone: strip non-digits first, exactly as registration does, then
+  // look the member up by phone hash.
+  const phoneDigits = String(phoneInput ?? "").replace(/\D/g, "");
+  if (phoneDigits.length < 4) await fail();
+  const phoneHash = await sha256Hex(phoneDigits);
+  const { data: memberRow, error } = await service
+    .from("members")
+    .select("_id, fitness_profile")
+    .eq("phone_hash", phoneHash)
+    .maybeSingle();
+  if (error) throw new ApiError(error.message, 500);
+  if (!memberRow) await fail();
+  // (fail() always throws, so memberRow is non-null from here on.)
+  const member = memberRow as { _id: unknown; fitness_profile?: Record<string, unknown> | null };
+
+  // DOB: strict string compare on normalized YYYY-MM-DD against the
+  // stored fitness_profile.date_of_birth. A malformed supplied DOB is
+  // a mismatch, not a validation error — the caller gets the generic
+  // message either way, so no oracle distinguishes the cases.
+  const suppliedDob = String(dateOfBirthInput ?? "").trim();
+  const storedDob = ((member.fitness_profile ?? {}) as Record<string, unknown>).date_of_birth;
+  if (typeof storedDob !== "string" || suppliedDob !== storedDob) await fail();
+
+  const resetToken = await issuePasswordResetToken(String(member._id));
+  return { reset_token: resetToken, expires_in_seconds: RESET_TOKEN_TTL_SECONDS };
+}
+
+/**
+ * Reset-password flow (exported for tests). POST { token, new_password }
+ * -> 200 { ok: true }. Verifies the HMAC token + expiry, updates the
+ * Auth password via the admin API, and clears must_change_password
+ * (same as change-password). New passwords must be at least 8 chars.
+ * The Auth user is found via the profiles row for the token's member id.
+ */
+export async function processResetPassword(
+  service: SupabaseClient,
+  tokenInput: unknown,
+  newPasswordInput: unknown,
+): Promise<{ ok: boolean }> {
+  const memberId = await verifyPasswordResetToken(tokenInput);
+  const newPassword = String(newPasswordInput ?? "");
+  if (newPassword.length < 8) {
+    throw new ApiError("New password must be at least 8 characters.", 400);
+  }
+  const { data: profile, error } = await service
+    .from("profiles")
+    .select("id")
+    .eq("member_id", memberId)
+    .maybeSingle();
+  if (error) throw new ApiError(error.message, 500);
+  if (!profile) throw new ApiError("Invalid or expired reset token.", 400);
+  const authUserId = String(profile.id);
+  const { error: updErr } = await service.auth.admin.updateUserById(authUserId, {
+    password: newPassword,
+  });
+  if (updErr) throw new ApiError(updErr.message, 500);
+  // The reset is the forced change — clear the flag (best-effort, never throws).
   await setMustChangePassword(service, authUserId, false);
   return { ok: true };
 }

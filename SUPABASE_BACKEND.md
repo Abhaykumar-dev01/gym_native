@@ -56,7 +56,7 @@ Supabase Auth ──► profiles table (role, permissions, member_id/provider_id
   'staff'`; `member` is `userType: 'member'`. Permissions keep the old
   flag names (`can_view_analytics`, `can_manage_billing`,
   `can_view_demographics`, `can_log_kiosk_attendance`).
-- Login goes through the **`login` Edge Function** (`supabase/functions/login/`), which enforces the rate limit + lockout around `signInWithPassword` — the frontend never signs in directly. Rate limiting is **DB-backed** (`login_attempts` table, `supabase/migrations/005_login_attempts.sql`): 5 attempts / 15 min / IP. Account lockout lives on `members.auth` jsonb: 5 failed attempts → locked 15 min, same semantics as before. All seeded users and newly registered members have `must_change_password=true` and must change their password on first login (via the login function's change-password action).
+- Login goes through the **`login` Edge Function** (`supabase/functions/login/`), which enforces the rate limit + lockout around `signInWithPassword` — the frontend never signs in directly. Rate limiting is **DB-backed** (`login_attempts` table, `supabase/migrations/005_login_attempts.sql`): 5 attempts / 15 min / IP. Account lockout lives on `members.auth` jsonb: 5 failed attempts → locked 15 min, same semantics as before. All seeded users and newly registered members have `must_change_password=true` and must change their password on first login (via the login function's change-password action). Forgot password is phone + date of birth (no email): `POST /functions/v1/login {action:'forgot-password', phone, date_of_birth}` returns a 15-minute HMAC reset token on a match (one generic error otherwise, rate-limited 5/15 min/IP under purpose `'forgot-password'`); `POST /functions/v1/login {action:'reset-password', token, new_password}` sets the new password and clears the flag. The recovery credential is `members.fitness_profile.date_of_birth` ("YYYY-MM-DD").
 - The seed creates Auth users via the admin API (service_role); all four seed passwords come from env vars (`SEED_OWNER_PASSWORD`, `SEED_KIOSK_PASSWORD`, `SEED_STAFF_PASSWORD`, `SEED_MEMBER_PASSWORD`), each ≥8 chars, fail closed if unset. Re-running the seed never resets passwords.
 
 ### Read-audit logging
@@ -84,7 +84,7 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | Old Express route | New endpoint | Notes |
 |---|---|---|
 | `GET /api/health` | *(none)* | No equivalent. Check the project in the Supabase dashboard, or call `q_all_branches`. |
-| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. |
+| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. Forgot password: `{action:'forgot-password', phone, date_of_birth}` → `{reset_token, expires_in_seconds: 900}`; reset: `{action:'reset-password', token, new_password}`. |
 | `GET /api/auth/me` | `supabase.auth.getUser()` + `profiles` row | Frontend `normalizeUser()` reads role from `app_metadata`. |
 | `POST /api/auth/logout` | `supabase.auth.signOut()` | No cookies any more. |
 | `POST /api/query {code}` | `POST /rest/v1/rpc/<q_name>` | See CQRS table below. |
@@ -225,8 +225,8 @@ owner dashboard loads; open the kiosk page and confirm the QR code shows.
 
 Seed accounts are the same as the Express version: owner `owner@gym.com`,
 kiosk `kiosk@gym.com`, staff Alex Morgan `staff@gym.com`, members Maya
-Thompson `member@gym.com` (MEM-100001) and Aarav Verma `aarav@gym.com`
-(MEM-100002). Their passwords come from the `SEED_*_PASSWORD` env vars —
+Thompson `member@gym.com` (MEM-100001, DOB 1998-05-14) and Aarav Verma
+`aarav@gym.com` (MEM-100002, DOB 2001-09-02). Their passwords come from the `SEED_*_PASSWORD` env vars —
 all seeded users have `must_change_password=true` and must change their
 password on first login. Re-running the seed never resets passwords.
 
@@ -289,14 +289,28 @@ the caps to 8 GB / 250 GB egress.
     (`qr-checkin`, `invoice-view`, `command`, `login`, `seed`,
     `nightly-job`, `qr-payload`); authenticated functions keep JWT
     verification on.
+18. **Registration uses a 6-digit OTP** (`crypto.getRandomValues`,
+    100000–999999) as the temporary Auth password when the owner leaves
+    the password blank; no expiry, valid until first login + reset. The
+    WhatsApp message carries `Your login OTP:` (redacted at rest); a
+    staff-supplied password is used as-is instead.
+19. **Forgot password is phone + date of birth** (no email):
+    `members.fitness_profile.date_of_birth` ("YYYY-MM-DD") is the
+    recovery credential; the reset token is a stateless 15-minute HMAC
+    (same signing key as invoice links, `pwd-reset:` domain prefix,
+    replayable within its window). Every dashboard's last panel has a
+    Sign out button (owner memberships, staff notices, member profile)
+    wired to `PulseFit.signOut()` + redirect to `./index.html`.
+20. **DOB lives in `fitness_profile`** (jsonb, no migration);
+    validated strictly (real calendar date, in the past, Asia/Kolkata
+    "today").
 
 ## 6. Honest limitations — what was NOT verified
 
 - **Nothing has run against a live Supabase project.** No migration has
   executed on real Postgres; no RPC, RLS policy, Edge Function, or
-  frontend call has ever run end to end. `deno check` passes on all 17
-  function files, 11 Deno unit tests pass (crypto round-trip, SHA-256
-  vs Node, QR sign/verify/expired/no-exp), and `node --check` passes on
+  frontend call has ever run end to end. `deno check` passes on all
+  function files, 57 Deno unit tests pass, and `node --check` passes on
   all frontend files — but that is type-checking, not a live test.
 - **RLS policies and PL/pgSQL bodies are validated by reading only.**
   `pg-mem` cannot parse `CREATE POLICY`, RLS, or PL/pgSQL, so the only

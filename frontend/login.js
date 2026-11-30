@@ -34,8 +34,23 @@
   // tab-scoped, checked persists it. See supabase-client.js for why the
   // choice is enforced via the storage backend.
   //
-  // "Forgot password?" (L19): wired to
-  // supabase.auth.resetPasswordForEmail() with the entered email.
+  // "Forgot password?" — phone + date of birth, no email involved.
+  // forgotPassword() opens a dialog (same card styling as the
+  // change-password screen) with exactly two fields: phone number
+  // (10 digits) and date of birth. Submitting calls
+  // PulseFit.forgotPassword(phone, dateOfBirth) — POST
+  // /functions/v1/login {action:'forgot-password', phone,
+  // date_of_birth} — and on success the backend returns
+  // {reset_token, expires_in_seconds}. The change-password screen is
+  // then REUSED in reset-token mode (showChangePasswordScreen({mode:
+  // 'reset', resetToken})) to set the new password via
+  // PulseFit.resetPassword(token, newPassword) — POST
+  // /functions/v1/login {action:'reset-password', token, new_password}.
+  // On success the user is returned to the sign-in form (no session
+  // exists in the reset flow, so there is no dashboard redirect).
+  // A failed verification shows one generic message that never says
+  // which field was wrong. The old email reset-link flow is gone
+  // entirely.
 
   const WORKSPACE_ROUTES = {
     member: './member_dashboard.html',
@@ -117,25 +132,81 @@
       }
     }
 
-    // L19: "Forgot password?" — send a reset link to the entered email.
-    // The message never says whether an account exists for that email.
-    async forgotPassword() {
-      const email = this.emailInput ? this.emailInput.value.trim() : '';
-      if (!email) {
-        this.showMessage('Enter your email address first, then tap "Forgot password?".', true);
-        return;
-      }
-      try {
-        const client = window.PulseFit.sb();
-        const res = await client.auth.resetPasswordForEmail(email);
-        if (res.error) throw new Error(res.error.message || 'Could not send a reset link.');
-        this.showMessage(
-          'If an account exists for ' + email + ', a password reset link has been sent to it.',
-          false
-        );
-      } catch (err) {
-        this.showMessage(err.message, true);
-      }
+    // "Forgot password?" — phone + date of birth (no email). Opens a
+    // dialog in the same card styling as the change-password screen.
+    // A failed verification shows one generic message that never says
+    // whether the phone or the date of birth was wrong.
+    forgotPassword() {
+      if (document.getElementById('pf-forgot-password')) return;
+      if (document.getElementById('pf-change-password')) return;
+
+      if (this.form) this.form.style.display = 'none';
+
+      const panel = document.createElement('div');
+      panel.id = 'pf-forgot-password';
+      panel.innerHTML =
+        '<p style="margin:0 0 4px;font-size:14px;font-weight:600;color:#2563eb;">Reset your password</p>' +
+        '<h2 style="margin:0 0 8px;font-size:22px;font-weight:700;">Forgot your password?</h2>' +
+        '<p style="margin:0 0 20px;font-size:14px;color:#63726a;">Enter the phone number on your membership and your date of birth. If they match, you can set a new password.</p>' +
+        '<form id="pf-forgot-password-form" style="display:grid;gap:16px;">' +
+        '<div><label style="display:block;margin-bottom:8px;font-size:14px;font-weight:500;">Phone number</label>' +
+        '<input id="pf-forgot-phone" type="tel" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" required placeholder="10-digit mobile number" autocomplete="tel" style="width:100%;border:1px solid #c9d8cf;border-radius:8px;padding:12px 16px;font-size:14px;outline:none;background:transparent;" /></div>' +
+        '<div><label style="display:block;margin-bottom:8px;font-size:14px;font-weight:500;">Date of birth</label>' +
+        '<input id="pf-forgot-dob" type="date" required style="width:100%;border:1px solid #c9d8cf;border-radius:8px;padding:12px 16px;font-size:14px;outline:none;background:transparent;" /></div>' +
+        '<button type="submit" id="pf-forgot-password-btn" style="min-height:44px;width:100%;border:none;border-radius:8px;background:#2563eb;color:#ffffff;font-size:14px;font-weight:600;cursor:pointer;">Continue</button>' +
+        '<button type="button" id="pf-forgot-password-cancel" style="min-height:44px;width:100%;border:1px solid #c9d8cf;border-radius:8px;background:transparent;color:#334155;font-size:14px;font-weight:600;cursor:pointer;">Back to sign in</button>' +
+        '</form>';
+      const anchor = this.form ? this.form.parentElement : null;
+      if (anchor) anchor.appendChild(panel);
+      else document.body.appendChild(panel);
+      // If a status banner already exists inside the now-hidden sign-in
+      // form (e.g. from an earlier failed attempt), move it into the
+      // visible panel so later messages are actually seen.
+      const oldBanner = document.getElementById('auth-status-banner');
+      if (oldBanner && !panel.contains(oldBanner)) panel.appendChild(oldBanner);
+
+      const closePanel = () => {
+        panel.remove();
+        if (this.form) this.form.style.display = '';
+      };
+
+      panel.querySelector('#pf-forgot-password-cancel').addEventListener('click', closePanel);
+
+      panel.querySelector('#pf-forgot-password-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const phone = panel.querySelector('#pf-forgot-phone').value.replace(/\D/g, '');
+        const dob = panel.querySelector('#pf-forgot-dob').value;
+        if (phone.length !== 10) {
+          this.showMessage('Enter your 10-digit phone number.', true);
+          return;
+        }
+        if (!dob) {
+          this.showMessage('Enter your date of birth.', true);
+          return;
+        }
+        if (dob > new Date().toISOString().slice(0, 10)) {
+          this.showMessage('Enter your date of birth.', true);
+          return;
+        }
+        const btn = panel.querySelector('#pf-forgot-password-btn');
+        btn.disabled = true;
+        btn.textContent = 'Checking...';
+        try {
+          const res = await window.PulseFit.forgotPassword(phone, dob);
+          // Hand the single-use reset token to the change-password
+          // screen, reused in reset mode (no session, no redirect).
+          closePanel();
+          this.showChangePasswordScreen({
+            mode: 'reset',
+            resetToken: res.reset_token,
+            expiresInSeconds: res.expires_in_seconds
+          });
+        } catch (err) {
+          this.showMessage('Those details did not match our records. Please check them and try again.', true);
+          btn.disabled = false;
+          btn.textContent = 'Continue';
+        }
+      });
     }
 
     async postLogin(email, password, userType = null) {
@@ -232,18 +303,53 @@
     // set, and when landing here with ?change_password=1 from a
     // dashboard. On success the flag is cleared server-side and the
     // user proceeds to their dashboard.
-    showChangePasswordScreen() {
+    //
+    // Reset mode — showChangePasswordScreen({mode: 'reset',
+    // resetToken, expiresInSeconds}): the SAME screen, reused for the
+    // phone + DOB forgot-password flow (no session, no signed-in user).
+    // Submit calls PulseFit.resetPassword(token, newPassword) instead
+    // of changePassword(), and on success the user is returned to the
+    // sign-in form with "Password updated. Please sign in with your new
+    // password." — there is deliberately NO dashboard redirect here.
+    showChangePasswordScreen(options) {
       if (document.getElementById('pf-change-password')) return;
+
+      const isReset = !!(options && options.mode === 'reset');
+      const resetToken = options && options.resetToken;
+      const expiresInSeconds =
+        options && typeof options.expires_in_seconds === 'number'
+          ? options.expires_in_seconds
+          : options && typeof options.expiresInSeconds === 'number'
+            ? options.expiresInSeconds
+            : null;
+      if (isReset && !resetToken) {
+        this.showMessage('Something went wrong. Please try "Forgot password?" again.', true);
+        return;
+      }
 
       if (this.form) this.form.style.display = 'none';
       const signInWrap = this.signInBtn ? this.signInBtn.parentElement : null;
 
+      const validityNote =
+        isReset && expiresInSeconds
+          ? ' This reset is valid for ' +
+            (expiresInSeconds >= 60
+              ? Math.ceil(expiresInSeconds / 60) + ' minute(s)'
+              : expiresInSeconds + ' second(s)') +
+            '.'
+          : '';
       const panel = document.createElement('div');
       panel.id = 'pf-change-password';
       panel.innerHTML =
-        '<p style="margin:0 0 4px;font-size:14px;font-weight:600;color:#2563eb;">Password change required</p>' +
+        '<p style="margin:0 0 4px;font-size:14px;font-weight:600;color:#2563eb;">' +
+        (isReset ? 'Password reset' : 'Password change required') +
+        '</p>' +
         '<h2 style="margin:0 0 8px;font-size:22px;font-weight:700;">Set a new password</h2>' +
-        '<p style="margin:0 0 20px;font-size:14px;color:#63726a;">Your account was created with a temporary password. Choose a new password (at least 8 characters) to continue.</p>' +
+        '<p style="margin:0 0 20px;font-size:14px;color:#63726a;">' +
+        (isReset
+          ? 'Choose a new password (at least 8 characters). You will sign in with it afterwards.' + validityNote
+          : 'Your account was created with a temporary password. Choose a new password (at least 8 characters) to continue.') +
+        '</p>' +
         '<form id="pf-change-password-form" style="display:grid;gap:16px;">' +
         '<div><label style="display:block;margin-bottom:8px;font-size:14px;font-weight:500;">New password</label>' +
         '<input id="pf-new-password" type="password" minlength="8" required placeholder="At least 8 characters" autocomplete="new-password" style="width:100%;border:1px solid #c9d8cf;border-radius:8px;padding:12px 16px;font-size:14px;outline:none;background:transparent;" /></div>' +
@@ -276,6 +382,17 @@
         btn.disabled = true;
         btn.textContent = 'Saving...';
         try {
+          if (isReset) {
+            // Reset flow: no session exists, so exchange the single-use
+            // token for the new password, then return to sign-in —
+            // never redirect to a dashboard from here.
+            await window.PulseFit.resetPassword(resetToken, newPw);
+            panel.remove();
+            if (this.form) this.form.style.display = '';
+            if (this.passwordInput) this.passwordInput.value = '';
+            this.showMessage('Password updated. Please sign in with your new password.', false);
+            return;
+          }
           await window.PulseFit.changePassword(newPw);
           this.showMessage('Password updated. Redirecting...', false);
           // The flag is cleared server-side; the pending user (or the
@@ -289,7 +406,12 @@
           }
           this.proceedToDashboard(user);
         } catch (err) {
-          this.showMessage((err && err.message) || 'Could not change password. Please try again.', true);
+          this.showMessage(
+            isReset
+              ? 'Could not reset your password. The reset may have expired — please try "Forgot password?" again.'
+              : (err && err.message) || 'Could not change password. Please try again.',
+            true
+          );
           btn.disabled = false;
           btn.textContent = 'Save new password';
         }
@@ -331,11 +453,15 @@
         banner.style.fontSize = '14px';
         banner.style.fontWeight = '500';
 
-        // On the change-password screen the sign-in form is hidden, so
-        // the banner must live inside the visible panel instead.
+        // On the change-password / forgot-password screen the sign-in
+        // form is hidden, so the banner must live inside the visible
+        // panel instead.
         const changePanel = document.getElementById('pf-change-password');
+        const forgotPanel = document.getElementById('pf-forgot-password');
         if (changePanel) {
           changePanel.appendChild(banner);
+        } else if (forgotPanel) {
+          forgotPanel.appendChild(banner);
         } else if (this.form) {
           this.form.appendChild(banner);
         } else if (this.signInBtn && this.signInBtn.parentElement) {

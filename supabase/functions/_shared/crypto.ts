@@ -111,6 +111,24 @@ export function generateTemporaryPassword(length = 12): string {
 }
 
 /**
+ * Registration OTP (replaces the random temporary password for members
+ * registered without a supplied password). A 6-digit numeric code,
+ * 100000–999999, from `crypto.getRandomValues`. The OTP IS the member's
+ * temporary Supabase Auth password (bcrypt-hashed in members.auth and
+ * set on the Auth user, exactly as the temporary password was) and it
+ * stays valid until first login + password reset — there is NO expiry
+ * timer on it. It is single-use in practice: once the member resets
+ * their password (forced by profiles.must_change_password) the Auth
+ * password changes and the OTP stops working. The OTP is sent once in
+ * the transient WhatsApp message and NEVER stored (see
+ * redactWhatsappPassword in service.ts).
+ */
+export function generateRegistrationOtp(): string {
+  const [value] = crypto.getRandomValues(new Uint32Array(1));
+  return String(100000 + (value % 900000));
+}
+
+/**
  * Guest-pass code (H9). 16 random bytes (>= 128-bit entropy) from
  * `crypto.getRandomValues`, uppercase hex, prefixed `GP-`. The plaintext
  * code is returned to the caller ONCE; only its SHA-256 hash is stored

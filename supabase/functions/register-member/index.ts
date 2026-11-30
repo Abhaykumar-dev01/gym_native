@@ -9,11 +9,14 @@
 //   * 400 'Valid plan_id and home_branch_id are required.'
 //   * 409 'A member with this email or phone number already exists.'
 //   * 400 'Membership plan not found.' / 'Home branch not found.'
-//   * When no password is supplied, the service generates a random
-//     temporary password server-side (H2); when one IS supplied it is
-//     used. The password goes into the transient WhatsApp message only —
-//     the stored message is redacted (H7) — and the new profile gets
-//     must_change_password=true.
+//   * When no password is supplied, the service generates a 6-digit
+//     registration OTP server-side (H2); when one IS supplied it is
+//     used. The OTP / password goes into the transient WhatsApp message
+//     only — the stored message is redacted (H7) — and the new profile
+//     gets must_change_password=true.
+//   * date_of_birth (optional, YYYY-MM-DD) is stored in
+//     fitness_profile and is the member's forgot-password recovery
+//     credential; an invalid value fails registration (400).
 // Creates member + membership + invoice (same invoice-number scheme
 // 'INV-' + Date.now() and same 18% GST math), builds the WhatsApp wa.me
 // prefilled message (credentials + invoice link), logs the REDACTED
@@ -62,7 +65,15 @@ Deno.serve(async (req: Request) => {
     const params = unwrapParams(body);
 
     // CMD_ADD_MEMBER cleaning + validation, verbatim — except the
-    // password, which is optional here (H2: generated server-side).
+    // password, which is optional here (H2: a 6-digit OTP is generated
+    // server-side when none is supplied).
+    const fitnessProfile: Record<string, unknown> = {
+      goal: params.goal ? String(params.goal).trim() : "General Fitness",
+    };
+    if (params.date_of_birth !== undefined && params.date_of_birth !== null &&
+      String(params.date_of_birth).trim() !== "") {
+      fitnessProfile.date_of_birth = String(params.date_of_birth).trim();
+    }
     const cleanData = {
       full_name: String(params.full_name || "").trim(),
       email: String(params.email || "").trim().toLowerCase(),
@@ -71,9 +82,7 @@ Deno.serve(async (req: Request) => {
       plan_id: String(params.plan_id || ""),
       home_branch_id: String(params.home_branch_id || ""),
       payment_mode: String(params.payment_mode || "UPI"),
-      fitness_profile: {
-        goal: params.goal ? String(params.goal).trim() : "General Fitness",
-      },
+      fitness_profile: fitnessProfile,
       created_by: callerEntityId(profile),
     };
     if (!cleanData.full_name || !cleanData.email || cleanData.phone.length < 4) {

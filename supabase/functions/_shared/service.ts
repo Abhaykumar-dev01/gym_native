@@ -34,7 +34,7 @@ import {
   decryptText,
   encryptText,
   generateGuestPassCode,
-  generateTemporaryPassword,
+  generateRegistrationOtp,
   hashGuestPassCode,
   sha256Hex,
   signInvoiceLink,
@@ -114,16 +114,61 @@ export interface WhatsappLogInput {
  * defence-in-depth). New rows are already stored redacted (see the
  * registration section), but rows written before the fix still contain
  * `Password: <secret>`; those must never be returned. Any line starting
- * with `Password:` is replaced with the same notice the stored redacted
- * message carries. Pure function — unit-tested.
+ * with `Password:` — or with `Your login OTP:` (the registration OTP
+ * that replaced the temporary password) — is replaced with the same
+ * notice the stored redacted message carries. Pure function —
+ * unit-tested.
  */
 export function redactWhatsappPassword(message: string): string {
   return message
     .split("\n")
-    .map((line) =>
-      /^Password:\s*\S/.test(line) ? "Password: (sent in WhatsApp — change it on first login)" : line
-    )
+    .map((line) => {
+      if (/^Password:\s*\S/.test(line)) {
+        return "Password: (sent in WhatsApp — change it on first login)";
+      }
+      if (/^Your login OTP:\s*\S/.test(line)) {
+        return "Your login OTP: (sent in WhatsApp — set a new password after your first login)";
+      }
+      return line;
+    })
     .join("\n");
+}
+
+/**
+ * Strict date-of-birth validator. Accepts ONLY a "YYYY-MM-DD" string
+ * that is a real calendar date (2026-02-30 fails the round-trip check)
+ * and lies strictly in the past. Returns the trimmed string unchanged.
+ * Throws ApiError 400 otherwise. Used by createMemberWithMembership
+ * and updateMemberProfile, and by the forgot-password flow's DOB
+ * comparison (via the same normalisation — see login_flow.ts).
+ * Pure function — unit-tested.
+ */
+export function validateDateOfBirth(value: unknown): string {
+  const dob = typeof value === "string" ? value.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
+    throw new ApiError("Date of birth must be a valid date in YYYY-MM-DD format.", 400);
+  }
+  const [y, m, d] = dob.split("-").map(Number);
+  const asDate = new Date(Date.UTC(y, m - 1, d));
+  if (
+    asDate.getUTCFullYear() !== y || asDate.getUTCMonth() !== m - 1 || asDate.getUTCDate() !== d
+  ) {
+    throw new ApiError("Date of birth must be a valid date in YYYY-MM-DD format.", 400);
+  }
+  // Lexicographic compare works for YYYY-MM-DD; today itself is not
+  // "past". "Today" is Asia/Kolkata (the gym's timezone — the nightly
+  // job computes its day boundaries the same way); using UTC here would
+  // wrongly reject a yesterday-IST birthdate in the early-morning IST hours.
+  const todayIst = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+  if (dob >= todayIst) {
+    throw new ApiError("Date of birth must be in the past.", 400);
+  }
+  return dob;
 }
 
 /** Insert into whatsapp_messages. Status is always 'generated' (delivery can never be confirmed). */
@@ -255,22 +300,33 @@ export async function resendWhatsappMessage(
 // H7 — password handling (audit fix). The member's password is NEVER
 // persisted in whatsapp_messages and NEVER returned by the messages API:
 //   * Registration builds TWO messages from the same body. The FULL
-//     message (with the temporary password) is transient: it is used only
-//     for the wa.me prefill URL and returned once in the API response.
-//   * The REDACTED message replaces the password line with
-//     "Password: (sent in WhatsApp — change it on first login)" and is
-//     what logWhatsappMessage stores — together with a wa.me URL built
-//     from the REDACTED text, so no stored field embeds the password
-//     (a wa.me URL is just the message text, URL-encoded).
+//     message (with the login OTP, or with a staff-supplied password)
+//     is transient: it is used only for the wa.me prefill URL and
+//     returned once in the API response.
+//   * The REDACTED message replaces the credential line with
+//     "Password: (sent in WhatsApp — change it on first login)" or
+//     "Your login OTP: (sent in WhatsApp — set a new password after
+//     your first login)" and is what logWhatsappMessage stores —
+//     together with a wa.me URL built from the REDACTED text, so no
+//     stored field embeds the credential (a wa.me URL is just the
+//     message text, URL-encoded).
 //   * The member's profile gets must_change_password=true (cleared by the
-//     login function when they change it), so the temporary password
+//     login function when they change it), so the temporary credential
 //     cannot live on indefinitely.
 //   * Renewal messages contain no password at all (verified — see below).
 //   * As defence-in-depth, getRecentWhatsappMessages re-redacts any
 //     pre-fix stored row at read time (see redactWhatsappPassword).
-// H2 — the temporary password is generated server-side here when the
-// caller supplies none (12 chars, crypto.getRandomValues); a supplied
-// password is used as-is.
+// H2 — when the caller supplies no password, a 6-digit registration OTP
+// is generated server-side here (crypto.getRandomValues, 100000–999999;
+// see generateRegistrationOtp). The OTP IS the temporary Auth password
+// (bcrypt hash + Auth user, exactly as the old random temporary password
+// was) and stays valid until first login + password reset — there is NO
+// expiry timer on it. A password supplied explicitly by staff is used
+// as-is instead, and the WhatsApp message then carries a `Password:`
+// line (redacted at rest as today).
+// DOB — members.fitness_profile.date_of_birth ("YYYY-MM-DD", validated
+// by validateDateOfBirth) is the recovery credential for the
+// forgot-password flow (see login_flow.ts). No migration: jsonb.
 // H8 — no plaintext phone is stored with the message any more: the
 // phone_digits column is gone from the insert (and from the schema).
 // ---------------------------------------------------------------------------
@@ -279,7 +335,7 @@ export interface CreateMemberInput {
   full_name: string;
   email: string;
   phone: string;
-  /** Optional: when omitted a random temporary password is generated server-side (H2). */
+  /** Optional: when omitted a 6-digit registration OTP is generated server-side (H2). */
   password?: string;
   plan_id: string;
   home_branch_id: string;
@@ -293,11 +349,22 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
   const nowStr = now.toISOString();
 
   // H2: no password supplied (the frontend no longer prefills one) ->
-  // generate a random temporary password server-side. It is used for the
-  // bcrypt hash, the Auth user, and the transient WhatsApp message only.
-  const tempPassword = data.password && data.password.trim()
-    ? data.password
-    : generateTemporaryPassword(12);
+  // generate a 6-digit registration OTP server-side. The OTP IS the
+  // temporary Auth password (bcrypt hash, Auth user, transient WhatsApp
+  // message only) and has NO expiry timer — it stays valid until first
+  // login + password reset. A supplied password is used as-is instead.
+  const suppliedPassword = data.password && data.password.trim() ? data.password : null;
+  const registrationOtp = suppliedPassword ? null : generateRegistrationOtp();
+  const tempPassword = suppliedPassword ?? registrationOtp!;
+
+  // DOB lives in fitness_profile.date_of_birth ("YYYY-MM-DD"); it is the
+  // forgot-password recovery credential, so an invalid value fails the
+  // registration rather than being stored silently wrong.
+  const profile = data.fitness_profile || {};
+  const dateOfBirth = profile.date_of_birth !== undefined && profile.date_of_birth !== null &&
+      String(profile.date_of_birth).trim() !== ""
+    ? validateDateOfBirth(profile.date_of_birth)
+    : null;
 
   const emailHash = await sha256Hex(data.email);
   const phoneHash = await sha256Hex(data.phone);
@@ -318,9 +385,14 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
   if (!branch) throw new Error("Home branch not found.");
 
   const password_hash = await bcrypt.hash(tempPassword, 10);
-  const profile = data.fitness_profile || {};
 
   const memberCode = "MEM-" + Date.now().toString().slice(-6);
+  const fitnessProfile: Record<string, unknown> = {
+    goal: (profile.goal as string) || "General Fitness",
+    height_cm: parseInt(String(profile.height_cm || 170), 10),
+    weight_kg: parseFloat(String(profile.weight_kg || 70)),
+  };
+  if (dateOfBirth) fitnessProfile.date_of_birth = dateOfBirth;
   const { data: member, error: memberErr } = await db
     .from("members")
     .insert({
@@ -335,11 +407,7 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
       joined_at: nowStr,
       last_checkin_at: nowStr,
       auth: { failed_attempts: 0, password_hash },
-      fitness_profile: {
-        goal: (profile.goal as string) || "General Fitness",
-        height_cm: parseInt(String(profile.height_cm || 170), 10),
-        weight_kg: parseFloat(String(profile.weight_kg || 70)),
-      },
+      fitness_profile: fitnessProfile,
     })
     .select("_id")
     .single();
@@ -403,14 +471,21 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
 
   // Registration confirmation on WhatsApp. A wa.me link can only prefill
   // text, never attach a file, so the invoice is delivered as a link.
-  // H7: TWO messages are built. `whatsappMessage` (WITH the temporary
-  // password) is transient — it feeds the wa.me URL returned in the API
-  // response and is never stored. `redactedMessage` replaces the
-  // password line and is what gets stored (with a wa.me URL built from
-  // the redacted text, so the stored URL cannot leak the password either).
+  // H7: TWO messages are built. `whatsappMessage` (WITH the login OTP,
+  // or with a staff-supplied password) is transient — it feeds the wa.me
+  // URL returned in the API response and is never stored.
+  // `redactedMessage` replaces the credential line and is what gets
+  // stored (with a wa.me URL built from the redacted text, so the stored
+  // URL cannot leak the credential either).
   const phoneDigits = String(data.phone || "").replace(/\D/g, "");
   const digits = waDigits(phoneDigits);
   const invoiceUrl = await invoiceViewUrl(String(invoice._id));
+  const credentialLine = registrationOtp
+    ? `Your login OTP: ${registrationOtp}`
+    : `Password: ${tempPassword}`;
+  const credentialHint = registrationOtp
+    ? "Use this OTP to sign in, then set your own password."
+    : "Please change this temporary password after your first login.";
   const whatsappMessage = [
     `Welcome to PulseFit, ${data.full_name}! Your membership is active.`,
     "",
@@ -421,8 +496,8 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
     "",
     "Your login:",
     `Email: ${data.email}`,
-    `Password: ${tempPassword}`,
-    "Please change this temporary password after your first login.",
+    credentialLine,
+    credentialHint,
     "",
     `Your invoice: ${invoiceUrl}`,
   ].join("\n");
@@ -1305,7 +1380,7 @@ export async function updateMemberSubscription(db: Db, memberIdStr: string, auto
 export async function updateMemberProfile(
   db: Db,
   memberIdStr: string,
-  { full_name, email, phone, goal, height_cm, weight_kg }: Record<string, unknown>,
+  { full_name, email, phone, goal, height_cm, weight_kg, date_of_birth }: Record<string, unknown>,
 ) {
   const memberId = toUuid(memberIdStr);
   const current = await db
@@ -1315,6 +1390,13 @@ export async function updateMemberProfile(
     .maybeSingle();
   if (current.error) throw new ApiError(current.error.message, 500);
   if (!current.data) throw new Error("Member not found.");
+
+  // Validate the DOB up front (when supplied): an invalid value fails
+  // the update rather than being merged silently wrong.
+  const newDob = date_of_birth !== undefined && date_of_birth !== null &&
+      String(date_of_birth).trim() !== ""
+    ? validateDateOfBirth(date_of_birth)
+    : null;
 
   const patch: Record<string, unknown> = {};
   if (full_name && typeof full_name === "string" && full_name.trim()) {
@@ -1337,7 +1419,8 @@ export async function updateMemberProfile(
   if (
     (goal && typeof goal === "string" && goal.trim()) ||
     (height_cm !== undefined && !isNaN(parseInt(String(height_cm), 10))) ||
-    (weight_kg !== undefined && !isNaN(parseFloat(String(weight_kg))))
+    (weight_kg !== undefined && !isNaN(parseFloat(String(weight_kg)))) ||
+    newDob
   ) {
     const profile = { ...((current.data.fitness_profile ?? {}) as Record<string, unknown>) };
     if (goal && typeof goal === "string" && goal.trim()) profile.goal = goal.trim();
@@ -1347,6 +1430,7 @@ export async function updateMemberProfile(
     if (weight_kg !== undefined && !isNaN(parseFloat(String(weight_kg)))) {
       profile.weight_kg = parseFloat(String(weight_kg));
     }
+    if (newDob) profile.date_of_birth = newDob;
     patch.fitness_profile = profile;
   }
 

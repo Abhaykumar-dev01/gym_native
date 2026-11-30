@@ -324,6 +324,17 @@
           return;
         }
 
+        // Sign out button at the end of the notices panel (last
+        // panel; id staff-sign-out-btn in staff_dashboard.html). Same
+        // behaviour as End shift: PulseFit.signOut() + redirect.
+        if (lower === 'sign out') {
+          e.preventDefault();
+          await window.PulseFit.signOut().catch(() => {});
+          sessionStorage.removeItem('pulsefit_user');
+          window.location.replace('./index.html');
+          return;
+        }
+
         if (lower === 'review' || lower === 'open profile' || btn.classList.contains('staff-profile-btn')) {
           e.preventDefault();
           const row = btn.closest('tr, div[class*="rounded"], div[class*="border"], li');

@@ -1091,6 +1091,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '<label style="font-size:13px;font-weight:600;color:#334155;">Full Name<input name="full_name" type="text" required style="' + fieldStyle + '" placeholder="e.g. Kabir Nair"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Date of Birth<input name="date_of_birth" type="date" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Optional — needed for phone + date-of-birth password reset.</span></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" placeholder="Leave blank for a generated password" style="' + fieldStyle + '"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
@@ -1117,6 +1118,11 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         // server generates a random temporary password (forced change
         // on first login). Only a typed password is sent.
         if (!params.password) delete params.password;
+        // Same treatment for an optional Date of Birth: a blank field
+        // sends nothing, so registration never blocks on it. A member
+        // without a DOB simply cannot use phone + DOB forgot-password
+        // until one is set (see the helper text on the field).
+        if (!params.date_of_birth) delete params.date_of_birth;
 
         try {
           const result = await this.apiCommand('CMD_ADD_MEMBER', params);

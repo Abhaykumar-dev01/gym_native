@@ -1,7 +1,7 @@
 // PulseFit — in-memory fake Supabase client for Deno tests (NO live DB).
 //
 // Supports only the PostgREST query shapes the Edge Function code under
-// test actually uses: select/eq/in/gte/gt/lte/lt/order/limit/maybeSingle/
+// test actually uses: select/eq/or/gte/gt/lte/lt/order/limit/maybeSingle/
 // single/insert/update/delete/rpc. Filters compare with strict equality
 // (ISO date strings compare lexicographically, as in Postgres). Anything
 // outside that surface throws "unsupported" so a test fails loudly
@@ -24,8 +24,8 @@ interface Filter {
   value: any;
 }
 
-function matches(row: Row, filters: Filter[]): boolean {
-  return filters.every((f) => {
+function matches(row: Row, filters: Filter[], orFilters: Filter[] = []): boolean {
+  const andOk = filters.every((f) => {
     const v = row[f.col];
     switch (f.op) {
       case "eq":
@@ -42,11 +42,14 @@ function matches(row: Row, filters: Filter[]): boolean {
         return Array.isArray(f.value) && f.value.includes(v);
     }
   });
+  // PostgREST .or("a.eq.1,b.eq.2") is an OR group ANDed with the rest.
+  return andOk && (orFilters.length === 0 || orFilters.some((f) => row[f.col] === f.value));
 }
 
 export class FakeBuilder {
   private op: "select" | "insert" | "update" | "delete" | null = null;
   private filters: Filter[] = [];
+  private orFilters: Filter[] = [];
   private orderCol: string | null = null;
   private orderAsc = true;
   private limitN: number | null = null;
@@ -67,6 +70,19 @@ export class FakeBuilder {
 
   eq(col: string, value: any): this {
     this.filters.push({ col, op: "eq", value });
+    return this;
+  }
+
+  /**
+   * PostgREST .or() — only the `col.eq.value,...` form is supported
+   * (the shape createMemberWithMembership's duplicate check uses).
+   * The group is ORed internally and ANDed with the other filters.
+   */
+  or(expr: string): this {
+    for (const part of String(expr).split(",")) {
+      const m = part.match(/^([^.]+)\.eq\.(.+)$/);
+      if (m) this.orFilters.push({ col: m[1], op: "eq", value: m[2] });
+    }
     return this;
   }
 
@@ -153,7 +169,7 @@ export class FakeBuilder {
     const store = this.client.store[this.table] ?? (this.client.store[this.table] = []);
     this.client.calls.push({ table: this.table, op: this.op ?? "select" });
     if (this.op === "select" || this.op === null) {
-      let rows = store.filter((r) => matches(r, this.filters));
+      let rows = store.filter((r) => matches(r, this.filters, this.orFilters));
       if (this.orderCol) {
         const col = this.orderCol;
         const asc = this.orderAsc;
@@ -177,13 +193,13 @@ export class FakeBuilder {
       return { data: inserted, error: null, count: inserted.length };
     }
     if (this.op === "update") {
-      const targets = store.filter((r) => matches(r, this.filters));
+      const targets = store.filter((r) => matches(r, this.filters, this.orFilters));
       for (const row of targets) Object.assign(row, this.updatePatch);
       return { data: targets, error: null, count: targets.length };
     }
     // delete
     const before = store.length;
-    this.client.store[this.table] = store.filter((r) => !matches(r, this.filters));
+    this.client.store[this.table] = store.filter((r) => !matches(r, this.filters, this.orFilters));
     return { data: [], error: null, count: before - this.client.store[this.table].length };
   }
 }
