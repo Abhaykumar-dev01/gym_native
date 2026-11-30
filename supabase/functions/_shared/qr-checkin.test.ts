@@ -45,11 +45,6 @@ async function validToken(): Promise<string> {
   return qr_token;
 }
 
-async function expiredToken(): Promise<string> {
-  const { qr_token } = JSON.parse(await signQrPayload(BRANCH_ID, "qr_checkin", -10)) as { qr_token: string };
-  return qr_token;
-}
-
 function verifyStub(calls: Array<Record<string, unknown>>) {
   return (
     _db: SupabaseClient,
@@ -93,20 +88,20 @@ Deno.test("qr-checkin: token is verified BEFORE member resolution", async () => 
   assertEquals(db.table("login_attempts")[0].purpose, "qr-checkin");
 });
 
-Deno.test("qr-checkin: expired token and unknown member give the SAME generic error", async () => {
+Deno.test("qr-checkin: garbage token and unknown member give the SAME generic error", async () => {
   const db = memberFixture();
   const calls: Array<Record<string, unknown>> = [];
-  const expired = await expiredToken();
+  const garbage = "deadbeef:deadbeef";
   const valid = await validToken();
 
-  let errExpired: unknown;
+  let errGarbage: unknown;
   try {
-    await processQrCheckin(req(), { qr_token: expired, member_code: "MEM-100001" }, {
+    await processQrCheckin(req(), { qr_token: garbage, member_code: "MEM-100001" }, {
       service: db as unknown as SupabaseClient,
       verify: verifyStub(calls),
     });
   } catch (e) {
-    errExpired = e;
+    errGarbage = e;
   }
   let errUnknown: unknown;
   try {
@@ -118,9 +113,9 @@ Deno.test("qr-checkin: expired token and unknown member give the SAME generic er
     errUnknown = e;
   }
   // No oracle: identical status and message for both failure kinds.
-  assertEquals((errExpired as ApiError).statusCode, (errUnknown as ApiError).statusCode);
-  assertEquals((errExpired as ApiError).message, (errUnknown as ApiError).message);
-  assertEquals((errExpired as ApiError).message, CHECKIN_FAILED);
+  assertEquals((errGarbage as ApiError).statusCode, (errUnknown as ApiError).statusCode);
+  assertEquals((errGarbage as ApiError).message, (errUnknown as ApiError).message);
+  assertEquals((errGarbage as ApiError).message, CHECKIN_FAILED);
   assertEquals(calls.length, 0);
 });
 

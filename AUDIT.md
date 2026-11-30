@@ -494,3 +494,26 @@ Four independent readers (SQL/RLS, RPC, Edge Functions, frontend/secrets) re-rea
 **Verification (coordinator):** `deno check` PASS · `deno lint` clean (27 files) · `deno test` **57 passed, 0 failed** (in-memory fake client, not a live DB) · `node --check` on all frontend JS PASS. Counts re-verified: 62 policies, 20/20 tables with RLS, 14 `q_*` RPCs, 11 Edge Functions.
 
 **Still not verified live:** everything in the v2 doc's "Not verified live" section — migrations on real Postgres, as-role tests, login round-trip + lockout + direct-grant behaviour and GoTrue platform throttling, OTP registration live, forgot-password round-trip, QR check-in on all three paths, invoice rendering/expiry, first cron run, gateway `verify_jwt` behaviour, client-IP detection behind Supabase's edge, the `net.http_collect_response` column-shape assumption.
+
+---
+
+## 12. Static check-in QR (owner decision) — 2026-12-01
+
+The owner asked for the check-in QR to be STATIC: it does not expire and does not rotate. This change set replaces the 10-minute rotating token (the §9 H10/H11/H12 fixes) with a deterministic per-branch token. The old MongoDB branch (`security-fixes-whatsapp`) keeps its expiring QR and is out of scope.
+
+**What changed (per file):**
+
+- `supabase/functions/_shared/crypto.ts` — `signQrPayload` now mints a DETERMINISTIC token: payload `{branch_id, activity_type, sig}` (no `iat`, no `exp`); the AES-CBC IV is fixed per branch (first 16 bytes of SHA-256(`PULSEFIT_QR_IV:${branchId}`)), so repeated calls return a byte-identical token. `verifyQrPayload` no longer checks expiry and accepts tokens without `exp`; legacy tokens minted before this change (which carry `iat`/`exp`) still verify — those fields are ignored. `qrTokenTtlSeconds()` and the `QR_TOKEN_TTL_SECONDS` env var are REMOVED (nothing else used them). The signature scheme is unchanged: `sig` = SHA-256(`PULSEFIT_QR:${branchId}`), so arbitrary/garbage tokens are still rejected.
+- `supabase/functions/qr-payload/index.ts` — header rewritten: static, deterministic, printable; handler unchanged.
+- `supabase/functions/qr-checkin/index.ts` — header rewritten: no expiry, no no-exp rejection; handler unchanged. `qr_checkin_flow.ts` needed no code change (it calls `verifyQrPayload`).
+- `supabase/functions/_shared/service.ts` — `verifyQrAndCheckIn` comment updated (decrypt + signature, no expiry). Token-first verification, the single generic error, per-IP rate limiting, and the same-day duplicate guard are UNCHANGED.
+- `frontend/kisok.js` — rotation removed: `refreshQrCode()` → `loadQrCode()` (fetch once on load), `startQrRotation()` + the 4-minute `setInterval` deleted. `frontend/kisok_attendance.html` — caption now reads "Same code every day — scan it at the entrance."
+- `supabase/functions/_shared/qr.test.ts` — rewritten to the static contract: sign → verify with no `iat`/`exp` keys; NEW test that two consecutive `signQrPayload` calls are byte-identical (and a different branch mints a different token); legacy token with an expired `exp` still verifies; tampered-branch and corrupted-token tests kept; the two expiry-rejection tests removed.
+- `supabase/functions/_shared/qr-checkin.test.ts` — the expired-token case replaced with a garbage-token case (same generic error as unknown member); `expiredToken()` helper removed.
+- `SUPABASE_BACKEND.md` — QR endpoint row now says STATIC; `QR_TOKEN_TTL_SECONDS` removed from the env table. Goal-files deploy doc — env row removed, Phase 8 checklist updated ("same token on every load, printable, never expires"), top update note added. `AUDIT.md` §3's `QR_TOKEN_TTL_SECONDS` rows are left as-is: they are the historical record of what the migration did, not current state.
+
+**Trade-off (owner chose this knowingly):** a static QR can be photographed or shared, so a member can check in from outside the gym. The remaining guards are the one-check-in-per-member-per-day duplicate guard (unique `(member_id, day)` index) and the per-IP check-in rate limit (5 failed attempts / 15 min). The H10 residual from the v2 re-audit (success-vs-failure oracle, remote mass check-in feasible) now applies more directly, since the token never changes.
+
+**Verification:** `deno check` PASS · `deno lint` clean · `deno test` 58 passed, 0 failed (57 pre-existing + 1 net-new: `qr.test.ts` went from 5 to 6 tests with the byte-identical determinism test; `qr-checkin.test.ts` count unchanged, one test reworked from expired-token to garbage-token; in-memory fake client, not a live DB) · `node --check` on all frontend JS PASS. Greps: zero `QR_TOKEN_TTL_SECONDS` / `qrTokenTtlSeconds` / `setInterval` in the QR path (the one remaining `QR_TOKEN_TTL_SECONDS` hit is the historical §3 row, left intentionally); zero `exp` handling in `qr-payload`/`qr-checkin` (the only `exp` left in the tree is the invoice-link expiry, which is unrelated).
+
+**Still needs a live project (after this change set):** the static QR end to end — `qr-payload` returns the same token on repeated live calls; a printed copy of that token checks a member in; a second check-in the same day returns `already_checked_in`; a garbage token is rejected with the generic error.

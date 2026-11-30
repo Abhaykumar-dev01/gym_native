@@ -2,15 +2,22 @@
 //
 // GET /functions/v1/qr-payload?branch_id=<uuid>
 // ANONYMOUS (H11 — decided): the kiosk display calls this with no
-// Authorization header, and the 10-minute signed QR token IS the
-// credential. No staff check is performed here; the token itself is
-// AES-encrypted with ENCRYPTION_KEY and expires after
-// QR_TOKEN_TTL_SECONDS (default 600 s), so only the server can mint a
-// token the check-in endpoint will accept.
+// Authorization header, and the STATIC signed QR token IS the
+// credential. No staff check is performed here; the token is
+// AES-encrypted with ENCRYPTION_KEY and carries the branch signature
+// `sig` = hash(`PULSEFIT_QR:${branchId}`), so only the server can mint
+// a token the check-in endpoint will accept.
+//
+// STATIC QR (owner decision 2026-12-01): the payload is deterministic
+// per branch — the same token on every call, no `iat`, no `exp`, no
+// rotation. The kiosk fetches it once on load and the same QR can be
+// printed and stuck on the wall. Trade-off (recorded in AUDIT.md §12):
+// a photographed/shared QR can check in from outside the gym; the
+// remaining guards are the one-check-in-per-member-per-day duplicate
+// guard and the check-in rate limit.
 //   * 400 'Invalid branchId' when branch_id is missing or not a UUID.
 //   * 200 { qr_json: '{"qr_token": "<iv_hex:cipher_hex>"}' } — the same
-//     JSON string Express generateBranchQrPayload returned. The kiosk
-//     display re-fetches a fresh token every few minutes.
+//     JSON string Express generateBranchQrPayload returned.
 // Every call is audit-logged (M3).
 
 import type { SupabaseClient } from "@supabase/supabase-js";

@@ -35,7 +35,8 @@
       this.isMasked = false;
       this.kioskData = null;
       // H12: the QR token currently displayed on screen. qr-checkin
-      // requires it; it is refreshed with the QR (see refreshQrCode).
+      // requires it. The QR is STATIC (owner decision 2026-12-01) —
+      // fetched once on load, the same token every time.
       this.currentQrToken = null;
       this.init();
     }
@@ -45,7 +46,7 @@
       this.setupEyeToggle();
       this.bindAllEvents();
       await this.loadLiveSummary();
-      this.startQrRotation();
+      this.loadQrCode();
     }
 
     async loadLiveSummary() {
@@ -63,10 +64,12 @@
       }
     }
 
-    // Rotating entrance QR: the kiosk display fetches a fresh signed token
-    // every 4 minutes (tokens expire after 10). If the fetch fails, the QR
-    // section stays hidden and the keypad keeps working.
-    async refreshQrCode() {
+    // Static entrance QR (owner decision 2026-12-01): the kiosk fetches
+    // the branch payload ONCE on load and displays it — no rotation, no
+    // refresh timer, the token never expires. The same QR can be printed
+    // and stuck on the wall. If the fetch fails, the QR section stays
+    // hidden and the keypad keeps working.
+    async loadQrCode() {
       const section = document.getElementById('kiosk-qr-section');
       const target = document.getElementById('kiosk-qr-code');
       if (!section || !target || !this.kioskData?.branch?._id) return;
@@ -93,15 +96,10 @@
         });
         section.style.display = '';
       } catch (err) {
-        console.error('[Kiosk] QR refresh failed:', err);
+        console.error('[Kiosk] QR load failed:', err);
         this.currentQrToken = null;
         section.style.display = 'none';
       }
-    }
-
-    startQrRotation() {
-      this.refreshQrCode();
-      setInterval(() => this.refreshQrCode(), 4 * 60 * 1000);
     }
 
     getIdDisplay() {

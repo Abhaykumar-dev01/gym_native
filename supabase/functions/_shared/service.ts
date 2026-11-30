@@ -814,7 +814,7 @@ export async function verifyQrAndCheckIn(
   { memberId, qr_token, activity_type }: { memberId: string; qr_token: string; activity_type?: string },
 ) {
   const mId = toUuid(memberId);
-  // Decrypt + signature + expiry (same messages/order as Express).
+  // Decrypt + signature (static QR — no expiry; same messages/order as Express for the two remaining failures).
   const decrypted = await verifyQrPayload(qr_token);
 
   const branch = await rowOrNull(db, "gym_branches", String(decrypted.branch_id));

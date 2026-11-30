@@ -16,8 +16,11 @@
 //     5 failed attempts / 15 min / IP -> 429. Only failures are recorded,
 //     so a busy kiosk's successful check-ins are never throttled.
 //   * Every attempt (success and failure) is audit-logged (M3).
-//   * The 10-minute token expiry and no-exp rejection are unchanged
-//     (see _shared/crypto.ts verifyQrPayload).
+//   * The QR token is STATIC (owner decision 2026-12-01): it never
+//     expires and there is no no-exp rejection (see _shared/crypto.ts
+//     verifyQrPayload). A photographed/shared QR can check in from
+//     outside the gym; the remaining guards are the duplicate guard
+//     and the rate limit below.
 //
 // H12 — member resolution, in order:
 //   * member_id (UUID) -> member_code (MEM-...) -> phone digits

@@ -168,10 +168,12 @@ export async function signInvoiceLink(invoiceId: string, expUnix: number): Promi
   return await hmacSha256Hex(key, `${invoiceId}.${expUnix}`);
 }
 
-/** AES-256-CBC encrypt. Returns `iv_hex:cipher_hex` (same format as Node). */
-export async function encryptText(plainText: string, keyBytes?: Uint8Array): Promise<string> {
+/** AES-256-CBC encrypt. Returns `iv_hex:cipher_hex` (same format as Node).
+ * The IV is random by default; pass `ivBytes` for a deterministic
+ * encryption (used only by the static branch QR — see signQrPayload). */
+export async function encryptText(plainText: string, keyBytes?: Uint8Array, ivBytes?: Uint8Array): Promise<string> {
   const key = await importAesKey(keyBytes ?? getEncryptionKey());
-  const iv = crypto.getRandomValues(new Uint8Array(16));
+  const iv = ivBytes ?? crypto.getRandomValues(new Uint8Array(16));
   const cipher = await crypto.subtle.encrypt(
     { name: "AES-CBC", iv: iv.slice().buffer as ArrayBuffer },
     key,
@@ -195,38 +197,46 @@ export async function decryptText(encryptedText: string, keyBytes?: Uint8Array):
   return textDecoder.decode(plain);
 }
 
-/** QR payload shape (identical to the Express generateBranchQrPayload). */
+/**
+ * STATIC QR payload (owner decision 2026-12-01 — the check-in QR does
+ * NOT expire and does NOT rotate). Shape: `{branch_id, activity_type,
+ * sig}` — no `iat`, no `exp`. The signature is `sig` =
+ * hash(`PULSEFIT_QR:${branchId}`), exactly as Express built it.
+ * Legacy tokens minted before this change may still carry `iat`/`exp`;
+ * verifyQrPayload ignores those fields, so old printed codes keep
+ * working.
+ */
 export interface QrPayload {
   branch_id: string;
   activity_type: string;
-  iat: number;
-  exp: number;
   sig: string;
-}
-
-/** QR token TTL in seconds. Default 600 (10 minutes), override with QR_TOKEN_TTL_SECONDS. */
-export function qrTokenTtlSeconds(): number {
-  return parseInt(Deno.env.get("QR_TOKEN_TTL_SECONDS") || "600", 10) || 600;
 }
 
 /**
  * Sign a branch QR payload. Returns the JSON string `{"qr_token": "<iv_hex:cipher_hex>"}`,
  * exactly as Express generateBranchQrPayload returned it.
+ *
+ * STATIC (2026-12-01): the payload is DETERMINISTIC per branch — the
+ * same plaintext, the same IV (first 16 bytes of
+ * SHA-256(`PULSEFIT_QR_IV:${branchId}`)), the same key — so repeated
+ * calls return a byte-identical token. The kiosk fetches it once and the
+ * same QR can be printed and stuck on the wall. The IV is not a secret
+ * (it is derived from the public branch id); the minting control is the
+ * AES ENCRYPTION_KEY plus the `sig` inside the payload, which only the
+ * server can produce for a branch. There is NO expiry and NO
+ * `QR_TOKEN_TTL_SECONDS` any more (removed with this change).
  */
 export async function signQrPayload(
   branchId: string,
   activityType = "qr_checkin",
-  ttlSeconds: number = qrTokenTtlSeconds(),
 ): Promise<string> {
-  const iat = Math.floor(Date.now() / 1000);
+  const ivHex = (await sha256HexRaw(`PULSEFIT_QR_IV:${branchId}`)).slice(0, 32);
   const raw = JSON.stringify({
     branch_id: String(branchId),
     activity_type: activityType,
-    iat,
-    exp: iat + ttlSeconds,
     sig: await sha256Hex(`PULSEFIT_QR:${branchId}`),
   });
-  return JSON.stringify({ qr_token: await encryptText(raw) });
+  return JSON.stringify({ qr_token: await encryptText(raw, undefined, hexDecode(ivHex)) });
 }
 
 /**
@@ -234,9 +244,13 @@ export async function signQrPayload(
  * verifyQrAndCheckIn (server.js), in the same order:
  *   1. undecryptable / unparsable  -> 'QR verification failed: Invalid cryptic key.'
  *   2. bad/missing branch_id or signature mismatch -> 'QR signature mismatch: Unauthorized club QR.'
- *   3. missing exp or expired    -> 'QR code expired. Please scan the current code at the entrance.'
- * Tokens without `exp` are rejected as expired (a QR that never expires can
- * be photographed and replayed from anywhere).
+ *
+ * STATIC QR (owner decision 2026-12-01): there is NO expiry check any
+ * more — a token never expires and tokens without `exp` are accepted.
+ * Legacy tokens minted before this change may carry `iat`/`exp`; those
+ * fields are ignored. The remaining guards against a photographed /
+ * shared QR are the one-check-in-per-member-per-day duplicate guard and
+ * the check-in rate limit (see verifyQrAndCheckIn / qr_checkin_flow.ts).
  */
 export async function verifyQrPayload(qrToken: string): Promise<QrPayload> {
   if (!qrToken || typeof qrToken !== "string") {
@@ -253,9 +267,7 @@ export async function verifyQrPayload(qrToken: string): Promise<QrPayload> {
   if (!decrypted.branch_id || !uuidRe.test(decrypted.branch_id) || decrypted.sig !== expectedSig) {
     throw new Error("QR signature mismatch: Unauthorized club QR.");
   }
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  if (typeof decrypted.exp !== "number" || nowSeconds > decrypted.exp) {
-    throw new Error("QR code expired. Please scan the current code at the entrance.");
-  }
+  // No expiry check: static QR (see signQrPayload). Any `iat`/`exp` on
+  // a legacy token is ignored.
   return decrypted;
 }

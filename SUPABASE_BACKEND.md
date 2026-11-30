@@ -101,7 +101,7 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | `PUT /api/members/me/subscription` | `POST /functions/v1/command {code:'CMD_TOGGLE_AUTO_RENEW'}` | |
 | `PUT /api/members/me/profile` | `POST /functions/v1/command {code:'CMD_UPDATE_MY_PROFILE'}` | |
 | `GET /api/owner/dashboard` | `POST /rest/v1/rpc/q_owner_dashboard` | Staff, `can_view_analytics`. |
-| `GET /api/branches/:id/qr-payload` | `GET /functions/v1/qr-payload?branch_id=...` | Anonymous; the 10-min signed token is the credential. |
+| `GET /api/branches/:id/qr-payload` | `GET /functions/v1/qr-payload?branch_id=...` | Anonymous; the STATIC signed token is the credential — it never expires, never rotates, same token on every call (owner decision 2026-12-01). |
 | `GET /api/invoices/:id/view` | `GET /functions/v1/invoice-view?invoice_id=...&exp=...&sig=...` | HMAC-signed link, 7-day expiry (403 on bad/expired token). Returns the printable HTML page. |
 | `GET /api/messages/recent` | `GET /functions/v1/messages?limit=&type=&member_id=` | Staff, `can_view_demographics`. Messages are stored redacted (no passwords). |
 | `POST /api/messages/:id/resend` | `POST /functions/v1/messages {action:'resend', id}` | Staff, `can_manage_billing`. Returns `{ok, url}` only; scoped to the caller's branches. |
@@ -190,7 +190,6 @@ npx supabase functions deploy seed qr-checkin qr-payload register-member \
 | `SEED_STAFF_PASSWORD` | 8+ chars — staff login password |
 | `SEED_MEMBER_PASSWORD` | 8+ chars — member login password |
 | `INVOICE_LINK_SECRET` | Optional — HMAC key for invoice links (falls back to `ENCRYPTION_KEY`) |
-| `QR_TOKEN_TTL_SECONDS` | `600` (optional) |
 | `PUBLIC_URL` | `https://<ref>.supabase.co` — invoice links point here |
 | `FRONTEND_URL` | Your frontend URL — CORS origin for functions |
 | `NIGHTLY_JOB_SECRET` | Random string — `x-nightly-secret` header for the nightly job (optional; without it only the service_role key can trigger it) |
