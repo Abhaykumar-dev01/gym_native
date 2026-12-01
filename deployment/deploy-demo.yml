@@ -1,0 +1,92 @@
+# Deploy the PulseFit demo to Supabase — manual trigger ONLY, never on push.
+#
+# Trigger it from GitHub: Actions -> "Deploy PulseFit demo" -> Run workflow
+# (pick the postgres-supabase branch). It runs deploy-pulsefit.sh --yes.
+#
+# Before the first run: deploy LOCALLY once (bash deploy-pulsefit.sh).
+# That creates the long-lived secrets in your local .env. Copy these 7 values
+# from that .env into the repo's GitHub Secrets (Settings -> Secrets and
+# variables -> Actions -> New repository secret):
+#   ENCRYPTION_KEY, SEED_TOKEN, NIGHTLY_JOB_SECRET,
+#   SEED_OWNER_PASSWORD, SEED_KIOSK_PASSWORD, SEED_STAFF_PASSWORD,
+#   SEED_MEMBER_PASSWORD
+# Plus these 4 (Supabase dashboard -> Project Settings -> API, and the
+# database password you set when creating the project):
+#   SUPABASE_URL (or SUPABASE_PROJECT_REF), SUPABASE_ANON_KEY,
+#   SUPABASE_SERVICE_ROLE_KEY, SUPABASE_DB_PASSWORD
+# Optional: FRONTEND_URL (your Vercel URL).
+#
+# Why fixed secrets: every Actions run is a fresh machine. If the script
+# generated new secrets each run, the encryption key, the nightly-job secret
+# and the seed passwords would stop matching the live project — so --yes mode
+# refuses to generate them and fails clearly instead.
+# The workflow only runs when you trigger it, and the commit the script makes
+# in Phase 6 carries [skip ci], so it can never loop a push-based workflow.
+
+name: Deploy PulseFit demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pulsefit-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Configure git (for the script's Phase 6 push)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Write .env from secrets
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          SEED_TOKEN: ${{ secrets.SEED_TOKEN }}
+          NIGHTLY_JOB_SECRET: ${{ secrets.NIGHTLY_JOB_SECRET }}
+          SEED_OWNER_PASSWORD: ${{ secrets.SEED_OWNER_PASSWORD }}
+          SEED_KIOSK_PASSWORD: ${{ secrets.SEED_KIOSK_PASSWORD }}
+          SEED_STAFF_PASSWORD: ${{ secrets.SEED_STAFF_PASSWORD }}
+          SEED_MEMBER_PASSWORD: ${{ secrets.SEED_MEMBER_PASSWORD }}
+          FRONTEND_URL: ${{ secrets.FRONTEND_URL }}
+        run: |
+          # One KEY='value' line per non-empty secret (empty ones are left
+          # out so the script's defaults still apply).
+          write_env() { if [ -n "$2" ]; then printf '%s=%q\n' "$1" "$2"; fi; }
+          {
+            write_env SUPABASE_URL "$SUPABASE_URL"
+            write_env SUPABASE_PROJECT_REF "$SUPABASE_PROJECT_REF"
+            write_env SUPABASE_ANON_KEY "$SUPABASE_ANON_KEY"
+            write_env SUPABASE_SERVICE_ROLE_KEY "$SUPABASE_SERVICE_ROLE_KEY"
+            write_env SUPABASE_DB_PASSWORD "$SUPABASE_DB_PASSWORD"
+            write_env ENCRYPTION_KEY "$ENCRYPTION_KEY"
+            write_env SEED_TOKEN "$SEED_TOKEN"
+            write_env NIGHTLY_JOB_SECRET "$NIGHTLY_JOB_SECRET"
+            write_env SEED_OWNER_PASSWORD "$SEED_OWNER_PASSWORD"
+            write_env SEED_KIOSK_PASSWORD "$SEED_KIOSK_PASSWORD"
+            write_env SEED_STAFF_PASSWORD "$SEED_STAFF_PASSWORD"
+            write_env SEED_MEMBER_PASSWORD "$SEED_MEMBER_PASSWORD"
+            write_env FRONTEND_URL "$FRONTEND_URL"
+          } > .env
+          echo ".env written (git-ignored, never committed)."
+
+      - name: Deploy (non-interactive)
+        run: bash deploy-pulsefit.sh --yes
