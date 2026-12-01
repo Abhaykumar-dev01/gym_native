@@ -56,6 +56,19 @@
 # service_role key, database password) and creates it — nothing else
 # to set up first. If .env already exists, it is used as-is.
 #
+# Non-interactive mode (for CI, e.g. GitHub Actions):
+#   bash deploy-pulsefit.sh --yes
+# Skips the confirmation prompt and never asks for .env values — everything
+# must already be set (in .env or the environment). Long-lived secrets
+# (ENCRYPTION_KEY, SEED_TOKEN, NIGHTLY_JOB_SECRET, the SEED_*_PASSWORDs)
+# are never generated in this mode: a CI runner's .env is thrown away
+# after the run, and regenerating them would stop matching the live
+# project (the encryption key would no longer decrypt existing data, the
+# cron job would call with the wrong secret, the seed passwords would
+# stop matching the accounts). Set them once — run locally first (the
+# script generates them and saves them to .env), then copy them from
+# .env into the CI secrets.
+#
 # Behaviour:
 #   - Stops at the first error (set -e). Fix the error, run it again —
 #     finished steps are recorded in .deploy-state/ and skipped on re-run.
@@ -65,6 +78,23 @@
 #   - .env is added to .gitignore automatically. Never commit it.
 # ============================================================================
 set -euo pipefail
+
+# --- args -------------------------------------------------------------------
+# --yes: non-interactive mode (for CI, e.g. GitHub Actions). Skips the
+# confirmation prompt and never asks for .env values — everything must
+# already be set (in .env or the environment). See the header.
+NONINTERACTIVE=false
+for arg in "$@"; do
+  case "$arg" in
+    --yes|-y) NONINTERACTIVE=true ;;
+    --help|-h)
+      echo "Usage: bash deploy-pulsefit.sh [--yes]"
+      echo "  --yes   non-interactive mode (CI): no prompts, no questions;"
+      echo "          all values must already be set in .env or the environment."
+      exit 0 ;;
+    *) echo "ERROR: unknown argument: $arg (only --yes is supported)"; exit 1 ;;
+  esac
+done
 
 REPO="Abhaykumar-dev01/gym_native"
 BRANCH="postgres-supabase"
@@ -103,10 +133,20 @@ gen_password() {
 }
 
 # If $1 is empty in .env, generate a value with $2, write it back to .env.
+# In --yes mode this never generates: a CI runner's .env is thrown away
+# after the run, so a regenerated value would stop matching the live
+# project. Set it once (run locally first, then copy it from .env into
+# the CI secrets).
 ensure_generated() {
   local var="$1" generator="$2" value
   value="${!var:-}"
   if [ -z "$value" ]; then
+    if [ "$NONINTERACTIVE" = true ]; then
+      echo "ERROR: $var is not set, and --yes mode never generates long-lived secrets."
+      echo "Set it once: run this script locally (it generates the value and saves it"
+      echo "to .env), then copy it into the CI secrets and run again."
+      exit 1
+    fi
     value="$($generator)"
     printf "%s='%s'\n" "$var" "$value" >> .env
     export "$var=$value"
@@ -145,8 +185,12 @@ if git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 echo "Working in: $(pwd)"
 
-# No .env yet? Create it now by asking for the 3 values from the dashboard.
+# No .env yet? In interactive mode, create it by asking for the 3 values
+# from the dashboard. In --yes mode, use the environment (CI secrets) instead.
 if [ ! -f .env ]; then
+  if [ "$NONINTERACTIVE" = true ]; then
+    echo "No .env file — using values from the environment (CI secrets)."
+  else
   echo "No .env file found — let's create it. You'll paste 3 values from the Supabase dashboard"
   echo "(Dashboard -> Project Settings -> API for the keys; the database password is the one"
   echo "you set when creating the project)."
@@ -170,11 +214,14 @@ if [ ! -f .env ]; then
     printf "FRONTEND_URL=%q\n" "$_frontend"
   } > .env
   echo "  OK: .env created (it is git-ignored — never commit it)"
+  fi
 fi
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
 
 PROJECT_REF="${SUPABASE_PROJECT_REF:-smfdemimjawohgasedrh}"
 SUPABASE_URL="${SUPABASE_URL:-https://$PROJECT_REF.supabase.co}"
@@ -188,11 +235,15 @@ done
 echo ""
 echo "This will deploy PulseFit to project: $PROJECT_REF"
 echo "Target: $SUPABASE_URL"
-read -r -p "Continue? [y/N] " answer
-case "$answer" in
-  y|Y) ;;
-  *) echo "Stopped. Nothing was changed."; exit 0 ;;
-esac
+if [ "$NONINTERACTIVE" = true ]; then
+  echo "(--yes: continuing without asking)"
+else
+  read -r -p "Continue? [y/N] " answer
+  case "$answer" in
+    y|Y) ;;
+    *) echo "Stopped. Nothing was changed."; exit 0 ;;
+  esac
+fi
 
 # --- prerequisites ----------------------------------------------------------
 for cmd in node npx curl git openssl; do
@@ -368,7 +419,7 @@ if [ -f frontend/supabase-config.example.js ]; then
     # The service_role key is NEVER in this file.
     git add -f frontend/supabase-config.js
     git add supabase/migrations/000_extensions.sql
-    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy)" 2>/dev/null || echo "  (nothing new to commit)"
+    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy) [skip ci]" 2>/dev/null || echo "  (nothing new to commit)"
     git push
     echo "  OK: pushed — Vercel will redeploy the frontend"
   else
