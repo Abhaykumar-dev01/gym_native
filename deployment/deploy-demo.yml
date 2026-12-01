@@ -1,7 +1,7 @@
 # Deploy the PulseFit demo to Supabase — manual trigger ONLY, never on push.
 #
 # Trigger it from GitHub: Actions -> "Deploy PulseFit demo" -> Run workflow
-# (pick the postgres-supabase branch). It runs deploy-pulsefit.sh --yes.
+# (pick the main branch). It runs deploy-pulsefit.sh --yes.
 #
 # Before the first run: deploy LOCALLY once (bash deploy-pulsefit.sh).
 # That creates the long-lived secrets in your local .env. Copy these 7 values

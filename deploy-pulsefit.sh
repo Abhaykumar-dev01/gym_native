@@ -49,7 +49,7 @@
 #   in Phase 6, so the repo and the database stay in step.
 #
 # One-step run (this script lives in the repo itself):
-#   git clone --branch postgres-supabase https://github.com/Abhaykumar-dev01/gym_native.git
+#   git clone https://github.com/Abhaykumar-dev01/gym_native.git
 #   cd gym_native
 #   bash deploy-pulsefit.sh
 # If .env is missing, the script asks for the 3 values (anon key,
@@ -97,7 +97,7 @@ for arg in "$@"; do
 done
 
 REPO="Abhaykumar-dev01/gym_native"
-BRANCH="postgres-supabase"
+BRANCH="main"
 TMPDIR="$(mktemp -d)"
 HOLD="$TMPDIR/hold"
 mkdir -p "$HOLD"

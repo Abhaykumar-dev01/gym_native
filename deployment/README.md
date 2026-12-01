@@ -37,7 +37,7 @@ git push
 ```
 
 Then: **Actions → Deploy PulseFit demo → Run workflow** (pick the
-`postgres-supabase` branch). It never runs on push.
+`main` branch). It never runs on push.
 
 Before the first Actions run: deploy locally once (that creates the long-lived
 secrets in your local `.env`), then copy those 7 values (`ENCRYPTION_KEY`,
