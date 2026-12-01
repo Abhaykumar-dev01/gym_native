@@ -40,7 +40,6 @@ max_client_conn = 100
 
 [auth]
 enabled = true
-port = 9999
 # Local dev only. The hosted project should use its own site URL.
 # PROD: site_url and additional_redirect_urls MUST be set to the real
 # frontend URL before any prod push — never ship localhost URLs.
@@ -50,9 +49,8 @@ jwt_expiry = 3600
 # L10: no open self-registration, and email confirmation is required —
 # even locally, so a pushed config can never open the front door.
 enable_signup = false
-enable_confirmations = true
 # Password login is used by the seed Edge Function; keep enabled locally.
-enable_anonymous_signins = false
+enable_anonymous_sign_ins = false
 
 [auth.email]
 enable_confirmations = true
@@ -64,12 +62,9 @@ secure_password_change = true
 
 [storage]
 enabled = true
-port = 5000
 file_size_limit = "50MiB"
 
 [functions]
-enabled = true
-port = 54325
 
 # L15: per-function JWT verification. Supabase's default is verify_jwt =
 # true, which would reject the anonymous flows at the gateway before any
@@ -108,13 +103,12 @@ verify_jwt = false
 
 [realtime]
 enabled = false
-port = 4000
 
 [studio]
 enabled = true
 port = 54323
 
 # Inbucket (local mail catcher) — lets password flows be tested locally.
-[inbucket]
+[local_smtp]
 enabled = true
 port = 54324
