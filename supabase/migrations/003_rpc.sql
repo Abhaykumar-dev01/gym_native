@@ -149,6 +149,22 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Access denied. No profile for this user.';
   END IF;
+  -- C1 phase 1 (session allowlist, migration 007): the JWT must be
+  -- one the app issued. A direct-grant session (POST /auth/v1/token
+  -- with the public anon key) was never recorded in app_sessions, so
+  -- it is rejected here even though the JWT is cryptographically
+  -- valid. The session_id claim is stable across refresh grants
+  -- (GoTrue reuses the session row), so refreshed app tokens keep
+  -- working. A missing/malformed claim fails closed (NULL::uuid is
+  -- NULL, so the EXISTS is false). q_kiosk_live is anonymous and
+  // never calls this function — unaffected.
+  IF NOT EXISTS (
+    SELECT 1 FROM public.app_sessions
+    WHERE session_id = (auth.jwt()->>'session_id')::uuid
+      AND user_id = auth.uid()
+  ) THEN
+    RAISE EXCEPTION 'Access denied. Session not issued by the app.';
+  END IF;
   -- N1 (audit fix): server-side forced password change. Every
   -- authenticated q_* RPC resolves its caller through this function
   -- FIRST, so raising here blocks all of them for a profile whose

@@ -66,13 +66,21 @@
 //     'reset-password' (5 failed token verifications / 15 min -> 429
 //     with { retry_after_ms }); only failed verifications consume budget.
 //
+// POST /functions/v1/login  { action: 'revoke-session' }
+//   * Requires a session (Authorization: Bearer <user JWT>). Deletes the
+//     caller's allowlist row from app_sessions (C1 phase 1 — the
+//     frontend calls this from signOut() before client.auth.signOut()).
+//     200 { ok: true }. Exempt from the forced-password-change 403 (a
+//     must-change user must always be able to sign out); a direct-grant
+//     session 401s here, which the frontend ignores (sign-out proceeds).
+//
 // The flow itself lives in _shared/login_flow.ts (unit-testable without
 // importing this handler module). No request bodies, phones, passwords,
 // tokens, or keys are ever logged.
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError, errorResponse, handleOptions, ok, parseJsonBody } from "../_shared/http.ts";
-import { getCallerProfile, getClientIp } from "../_shared/auth.ts";
+import { getCallerProfile, getClientIp, revokeAppSessions } from "../_shared/auth.ts";
 import { processChangePassword, processForgotPassword, processLogin, processResetPassword } from "../_shared/login_flow.ts";
 import { recordAudit } from "../_shared/audit.ts";
 import { getAnonClient, getServiceClient } from "../_shared/supabase.ts";
@@ -120,6 +128,23 @@ Deno.serve(async (req: Request) => {
       const result = await processResetPassword(service, body.token, body.new_password, getClientIp(req));
       await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
       return ok(req, result, 200);
+    }
+
+    if (body.action === "revoke-session") {
+      code = "revoke-session";
+      // C1 phase 1: the frontend calls this from signOut() BEFORE
+      // client.auth.signOut(), so the allowlist row for this session
+      // dies with the session (GoTrue kills the session server-side
+      // regardless — this is defence-in-depth for the allowlist).
+      // allowMustChangePassword: a must-change user must always be
+      // able to sign out, and revocation is safe to allow. If the
+      // caller holds a direct-grant session, getCallerProfile 401s
+      // (allowlist) — the frontend ignores that and signs out anyway.
+      const profile = await getCallerProfile(req, { allowMustChangePassword: true });
+      userId = profile.id;
+      await revokeAppSessions(service, profile.id);
+      await recordAudit(service, { type: "auth", code, statusCode: 200, userId });
+      return ok(req, { ok: true }, 200);
     }
 
     const anon = getAnonClient(req);

@@ -101,6 +101,121 @@ export function enforceNoPendingPasswordChange(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Session allowlist (C1 phase 1 — see supabase/migrations/007_app_sessions.sql).
+//
+// A direct POST /auth/v1/token?grant_type=password with the public anon
+// key returns a valid GoTrue JWT, bypassing the login function entirely.
+// The app therefore records every session IT issues (login function
+// only) in public.app_sessions, and getCallerProfile rejects any JWT
+// whose session_id is not in that table. GoTrue's session_id claim is
+// stable across refresh-token grants (verified from the GoTrue source),
+// so refreshed app tokens keep working; GoTrue itself deletes the
+// session row on sign-out / password change, so a stale allowlist row
+// can never resurrect a dead session.
+//
+// Phase 1 covers Edge Functions (here) and RPCs (_rpc_profile in
+// 003_rpc.sql). PostgREST direct reads are NOT gated yet (phase 2:
+// add app_session_allowed() to the 62 RLS policies) — a direct-grant
+// session can still read its own branch-scoped rows via PostgREST.
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract the `session_id` claim from a JWT access token (base64url
+ * payload decode, NO signature check — callers only ever decode tokens
+ * GoTrue minted in this same request, or tokens getUser() already
+ * verified). Returns null for a non-JWT string or a token without the
+ * claim. Pure — unit-tested directly.
+ */
+export function decodeJwtSessionId(token: unknown): string | null {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as Record<string, unknown>;
+    const sid = payload.session_id;
+    return typeof sid === "string" && sid.length > 0 ? sid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record a session the login function just issued. Upsert on
+ * session_id, so a retry re-recording the same session is a no-op.
+ * Throws ApiError 500 on a DB error (fail loud: a session that is not
+ * recorded is useless — every Edge/RPC call would 401 it — so a
+ * missing app_sessions table must surface at login, not silently).
+ * The IP is stored only when it parses as an IP (inet column rejects
+ * the "unknown" fallback from getClientIp).
+ */
+export async function recordAppSession(
+  service: SupabaseClient,
+  userId: string,
+  sessionId: string,
+  ip: string | null,
+): Promise<void> {
+  const ipValue = ip && /^[0-9a-fA-F:.]+$/.test(ip) ? ip : null;
+  const { error } = await service.from("app_sessions").upsert(
+    { session_id: sessionId, user_id: userId, issued_ip: ipValue },
+    { onConflict: "session_id" },
+  );
+  if (error) throw new ApiError(error.message, 500);
+}
+
+/**
+ * Reject any JWT whose session was not issued by the login function.
+ * Throws ApiError 401 "Access denied. Session not issued by the app."
+ * when the token carries no session_id, or no app_sessions row exists
+ * for (session_id, user_id). A DB error is a 500 (fail loud, never
+ * fail open: a broken allowlist lookup must not admit anyone).
+ */
+export async function assertAppSession(
+  service: SupabaseClient,
+  userId: string,
+  sessionId: string | null,
+): Promise<void> {
+  if (!sessionId) {
+    throw new ApiError("Access denied. Session not issued by the app.", 401);
+  }
+  const { data, error } = await service
+    .from("app_sessions")
+    .select("session_id")
+    .eq("session_id", sessionId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw new ApiError(error.message, 500);
+  if (!data) {
+    throw new ApiError("Access denied. Session not issued by the app.", 401);
+  }
+}
+
+/**
+ * Delete all allowlist rows for a user (password change / sign-out).
+ * Best-effort, NEVER throws: GoTrue already kills the sessions
+ * server-side on both paths, so this is defence-in-depth only (and a
+ * stale row is cleaned by the nightly prune); a DB error here must
+ * never turn a successful password change into a 500.
+ */
+export async function revokeAppSessions(
+  service: SupabaseClient,
+  userId: string,
+): Promise<void> {
+  try {
+    const { error } = await service.from("app_sessions").delete().eq("user_id", userId);
+    if (error) {
+      console.error("[AUTH] app_sessions revoke failed:", error.message);
+    }
+  } catch (e) {
+    console.error(
+      "[AUTH] app_sessions revoke failed:",
+      e instanceof Error ? e.message : e,
+    );
+  }
+}
+
 /** Resolve the caller from the Authorization header. 401 when missing/invalid. */
 export async function getCallerProfile(
   req: Request,
@@ -111,7 +226,19 @@ export async function getCallerProfile(
   if (error || !data.user) {
     throw new ApiError("Access denied. Missing or invalid token.", 401);
   }
-  const profile = await getProfileByAuthUserId(getServiceClient(), data.user.id);
+  // C1 phase 1 (session allowlist): the JWT is cryptographically
+  // valid, but it must also be one the app issued. A direct-grant
+  // session (POST /auth/v1/token with the public anon key) was never
+  // recorded in app_sessions, so it 401s here even though getUser()
+  // succeeded. The login function's own sign-in action never calls
+  // this, so issuing is unaffected; anonymous paths never call it
+  // either. A direct-grant holder who tries change-password is
+  // rejected and must sign in through the app first — intended.
+  const service = getServiceClient();
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const sessionId = decodeJwtSessionId(authHeader.replace(/^Bearer\s+/i, ""));
+  await assertAppSession(service, data.user.id, sessionId);
+  const profile = await getProfileByAuthUserId(service, data.user.id);
   // N1: enforced by default; only the exempt call sites pass
   // allowMustChangePassword (see GetCallerProfileOptions).
   enforceNoPendingPasswordChange(profile, options.allowMustChangePassword ?? false);

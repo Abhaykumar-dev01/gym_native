@@ -35,15 +35,18 @@ import {
   checkLoginRateLimit,
   checkRateLimit,
   clearForcedPasswordChange,
+  decodeJwtSessionId,
   getProfileByAuthUserId,
   isLocked,
   lockoutMessage,
+  recordAppSession,
   recordLoginAttempt,
   recordMemberFailedLogin,
   recordProviderFailedLogin,
   recordRateLimitAttempt,
   resetMemberLockout,
   resetProviderLockout,
+  revokeAppSessions,
   type MemberAuthRow,
   type ProviderAuthRow,
 } from "./auth.ts";
@@ -163,6 +166,21 @@ export async function processLogin(
       throw new ApiError(EXPIRED_OTP_ERROR, 403, { code: "otp_expired" });
     }
   }
+  // C1 phase 1 (session allowlist): record the session this login
+  // just issued, so getCallerProfile / _rpc_profile() accept it. The
+  // session_id claim is decoded from the minted access token (no
+  // signature check — GoTrue minted it in this same call). A token
+  // without the claim is never recorded (defensive only — GoTrue
+  // always issues session_id; the session would 401 on every
+  // Edge/RPC call, so a warning is logged for the function logs).
+  // This runs AFTER the OTP check above, so an expired OTP's tokens
+  // are dropped before any session is recorded.
+  const sessionId = decodeJwtSessionId(data.session.access_token);
+  if (sessionId) {
+    await recordAppSession(service, data.user.id, sessionId, ip);
+  } else {
+    console.error("[LOGIN] issued access token carries no session_id; session not recorded");
+  }
   return {
     access_token: data.session.access_token,
     refresh_token: data.session.refresh_token,
@@ -242,6 +260,10 @@ export async function processChangePassword(
   // enforcement, so a failure here is retryable, not a lockout.
   const profile = await getProfileByAuthUserId(service, authUserId);
   await rotateLegacyPasswordHash(service, profile.member_id, profile.provider_id, newPassword);
+  // C1 phase 1: the old sessions die with the password — drop their
+  // allowlist rows too (best-effort; GoTrue already killed the
+  // sessions server-side, so a failure here is only logged).
+  await revokeAppSessions(service, authUserId);
   // H7/N1: the forced change is done — clear BOTH the flag and the OTP
   // expiry (best-effort, never throws; see clearForcedPasswordChange).
   await clearForcedPasswordChange(service, authUserId);
@@ -498,6 +520,10 @@ export async function processResetPassword(
   // N2: rotate the legacy hash FIRST (this is what kills the token),
   // then clear the forced-change markers.
   await rotateLegacyPasswordHash(service, memberId, null, newPassword);
+  // C1 phase 1: the old sessions die with the password — drop their
+  // allowlist rows too (best-effort; GoTrue already killed the
+  // sessions server-side, so a failure here is only logged).
+  await revokeAppSessions(service, authUserId);
   // The reset is the forced change — clear BOTH the flag and the OTP
   // expiry (best-effort, never throws; see clearForcedPasswordChange).
   await clearForcedPasswordChange(service, authUserId);

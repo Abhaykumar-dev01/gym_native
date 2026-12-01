@@ -1827,10 +1827,30 @@ export async function executeNightlyJob(db: Db, targetDate: Date = new Date()) {
     );
   }
 
+  // 6. Prune the C1 session allowlist (migration 007). Rows whose
+  // session GoTrue no longer has (signed out / password changed /
+  // expired) plus rows older than 30 days are dropped by
+  // prune_app_sessions() (SECURITY DEFINER, service role only) and
+  // the count is reported as app_sessions_pruned. Best-effort for the
+  // step as a whole — a database where migration 007 has not run yet
+  // must never abort the nightly job; failures are only logged and
+  // the count stays 0.
+  let appSessionsPruned = 0;
+  try {
+    const { data: prunedSessions, error: sessErr } = await db.rpc("prune_app_sessions");
+    if (sessErr) throw new ApiError(sessErr.message, 500);
+    appSessionsPruned = typeof prunedSessions === "number" ? prunedSessions : 0;
+  } catch (e) {
+    console.error(
+      "[CRON] app_sessions prune step failed:",
+      e instanceof Error ? e.message : e,
+    );
+  }
+
   console.log(
     `[CRON] Nightly analytics updated. Expired memberships: ${expiredSubs ?? 0}, audit logs pruned: ${
       pruned ?? 0
-    }, expired OTPs neutralised: ${expiredOtpsNeutralised}`,
+    }, expired OTPs neutralised: ${expiredOtpsNeutralised}, app sessions pruned: ${appSessionsPruned}`,
   );
 
   return {
@@ -1838,6 +1858,7 @@ export async function executeNightlyJob(db: Db, targetDate: Date = new Date()) {
     expired_members_updated: expiredMembers ?? 0,
     audit_logs_pruned: pruned ?? 0,
     expired_otps_neutralised: expiredOtpsNeutralised,
+    app_sessions_pruned: appSessionsPruned,
     snapshot: snapshotDoc,
   };
 }

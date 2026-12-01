@@ -502,7 +502,25 @@
   }
 
   // Replaces POST /api/auth/logout.
+  //
+  // C1 phase 1 (session allowlist): before GoTrue signs the session
+  // out, tell the login function to drop this session's allowlist row
+  // (action 'revoke-session'). Best-effort and fail-open: if the
+  // revoke call fails (dead session, offline), sign-out still
+  // proceeds — GoTrue kills the session regardless, and the nightly
+  // prune cleans the row. Note api() redirects to the sign-in page on
+  // a 401 before throwing; for a sign-out call that end state is
+  // correct anyway (a 401 means the session is already dead), and the
+  // catch below only swallows the thrown error.
   async function signOut() {
+    try {
+      await api('/functions/v1/login', {
+        method: 'POST',
+        body: { action: 'revoke-session' }
+      });
+    } catch (e) {
+      // Ignore: sign-out proceeds regardless (see above).
+    }
     var client = requireClient();
     var res = await client.auth.signOut();
     if (res.error) throw new Error(res.error.message || 'Sign out failed.');

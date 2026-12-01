@@ -84,9 +84,9 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 | Old Express route | New endpoint | Notes |
 |---|---|---|
 | `GET /api/health` | *(none)* | No equivalent. Check the project in the Supabase dashboard, or call `q_all_branches`. |
-| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. Forgot password: `{action:'forgot-password', phone, date_of_birth}` → `{reset_token, expires_in_seconds: 900}`; reset: `{action:'reset-password', token, new_password}`. N2: the reset token is single-use (bound to the member's current bcrypt hash — it dies when the password changes) and reset-password is rate-limited (5 failed verifications / 15 min / IP). |
+| `POST /api/auth/login` | `POST /functions/v1/login {email, password}` | Rate limit + lockout enforced in the function; returns `{access_token, refresh_token, user, profile}` for `setSession()`. Change password: `POST /functions/v1/login {action:'change-password', new_password}` with the session token. Forgot password: `{action:'forgot-password', phone, date_of_birth}` → `{reset_token, expires_in_seconds: 900}`; reset: `{action:'reset-password', token, new_password}`. N2: the reset token is single-use (bound to the member's current bcrypt hash — it dies when the password changes) and reset-password is rate-limited (5 failed verifications / 15 min / IP). C1 phase 1: the function records every session it issues in `app_sessions` (migration 007); Edge Functions (`getCallerProfile`) and RPCs (`_rpc_profile()`) reject any JWT whose `session_id` was never recorded — a direct-grant session 401s. |
 | `GET /api/auth/me` | `supabase.auth.getUser()` + `profiles` row | Frontend `normalizeUser()` reads role from `app_metadata`. |
-| `POST /api/auth/logout` | `supabase.auth.signOut()` | No cookies any more. |
+| `POST /api/auth/logout` | `supabase.auth.signOut()` | No cookies any more. C1 phase 1: `signOut()` first POSTs `{action:'revoke-session'}` to the login function (best-effort, fail-open) so the session's allowlist row dies with the session. |
 | `POST /api/query {code}` | `POST /rest/v1/rpc/<q_name>` | See CQRS table below. |
 | `POST /api/command {code}` | `POST /functions/v1/command {code, params}` | Same whitelist + validation. |
 | `POST /api/seed` | `POST /functions/v1/seed` | Same `x-seed-token` gate. All four seed passwords from env vars; re-running never resets passwords. |
@@ -166,6 +166,9 @@ Base: `<SUPABASE_URL>` = `https://<PROJECT_REF>.supabase.co`.
 5. `supabase/migrations/003_rpc.sql` — 14 RPC functions.
 6. `supabase/migrations/004_cron.sql` — **after** deploying functions
    (see 3d): fill in `<PROJECT_REF>` and `<NIGHTLY_JOB_SECRET>`, then run.
+7. `supabase/migrations/007_app_sessions.sql` — `app_sessions` table +
+   `prune_app_sessions()` for the C1 session allowlist (run last;
+   depends only on `profiles` from 001 and built-in `auth.sessions`).
 
 ### 3c. Deploy the Edge Functions
 
@@ -330,18 +333,42 @@ the caps to 8 GB / 250 GB egress.
     (`expired_otps_neutralised` in the summary): profiles flagged with
     an expired OTP get a random unusable Auth password, so the direct
     grant dies within 24h of expiry.
+24. **C1 session allowlist (phase 1, no external service):** the login
+    function is the ONLY issuer of sessions (verified: the single
+    `signInWithPassword` call site; the frontend never signs in
+    directly). On every sign-in it records `(user_id, session_id,
+    issued_ip)` in `app_sessions` (migration 007, RLS enabled with no
+    policies — service role only). `getCallerProfile` (Edge Functions)
+    and `_rpc_profile()` (all 13 authenticated RPCs) reject any JWT
+    whose `session_id` is not in that table (401 `"Access denied.
+    Session not issued by the app."`) — a direct-grant session 401s
+    even though the JWT is valid. The `session_id` claim is stable
+    across refresh grants (GoTrue reuses the session row), so refreshed
+    app tokens keep working. Password change (both paths) and sign-out
+    (`revoke-session` action, called by `signOut()` before
+    `client.auth.signOut()`, best-effort) delete the user's rows; the
+    nightly job prunes rows for sessions GoTrue no longer has plus
+    rows older than 30 days (`app_sessions_pruned` in the summary).
+    Phase 2 is NOT done: PostgREST direct reads are not gated, so a
+    direct-grant session can still read its own branch-scoped rows via
+    PostgREST. Dashboard step (user): Authentication → Sign In /
+    Providers → Email → minimum password length **12** + upper + lower
+    + digit + symbol. Live checklist before calling C1 closed: direct
+    grant → 401 on RPCs/Edge Functions; refresh → still works; sign-out
+    → old token 401; password change → old session dead (see AUDIT.md
+    §15).
 
 ## 6. Honest limitations — what was NOT verified
 
 - **Nothing has run against a live Supabase project.** No migration has
   executed on real Postgres; no RPC, RLS policy, Edge Function, or
   frontend call has ever run end to end. `deno check` passes on all
-  function files, 57 Deno unit tests pass, and `node --check` passes on
+  function files, 86 Deno unit tests pass, and `node --check` passes on
   all frontend files — but that is type-checking, not a live test.
 - **RLS policies and PL/pgSQL bodies are validated by reading only.**
   `pg-mem` cannot parse `CREATE POLICY`, RLS, or PL/pgSQL, so the only
   thing it proved is that `001_schema.sql` loads (39/39 statements).
-  Before relying on this: run 001–004 on a throwaway project, call each
+  Before relying on this: run 001–007 on a throwaway project, call each
   RPC as owner/staff/member/kiosk/anon, and confirm a member cannot see
   another member's rows and kiosk cannot SELECT members/invoices.
 - **Staff visibility of members is derived from memberships.** `members`
