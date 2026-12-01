@@ -1,18 +1,17 @@
 (function () {
   class PulseFitPortalClient {
-    constructor(apiBaseUrl = window.PULSEFIT_API_URL || 'http://localhost:3000/api') {
-      this.apiBaseUrl = apiBaseUrl;
+    constructor() {
+      // API access is via window.PulseFit (supabase-client.js).
       this.currentUser = null;
     }
 
-    async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = '/index.html' } = {}) {
+    async enforceAuth({ requiredUserType = null, requiredPermission = null, redirectUrl = './index.html' } = {}) {
       try {
-        const res = await fetch(this.apiBaseUrl + '/auth/me', { credentials: 'include' });
-        if (!res.ok) {
+        const user = await window.PulseFit.currentUser();
+        if (!user) {
           window.location.replace(redirectUrl);
           return null;
         }
-        const { user } = await res.json();
 
         if (requiredUserType && user.userType !== requiredUserType) {
           window.location.replace(redirectUrl);
@@ -31,38 +30,19 @@
       }
     }
 
+    // Was POST /api/query - now a PostgREST RPC call via the shared helper.
     async apiQuery(queryCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ queryCode, params })
-      });
-
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Query failed: ' + queryCode);
-      }
-      return payload.data;
+      return window.PulseFit.query(queryCode, params);
     }
 
+    // Was POST /api/command - now the `command` Edge Function (with the
+    // register-member / renew-member special cases) via the shared helper.
     async apiCommand(commandCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ commandCode, params })
-      });
-
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Command failed: ' + commandCode);
-      }
-      return payload.data;
+      return window.PulseFit.command(commandCode, params);
     }
 
-    async logout(redirectUrl = '/index.html') {
-      await fetch(this.apiBaseUrl + '/auth/logout', { method: 'POST', credentials: 'include' });
+    async logout(redirectUrl = './index.html') {
+      await window.PulseFit.signOut().catch(() => {});
       sessionStorage.removeItem('pulsefit_user');
       window.location.replace(redirectUrl);
     }
@@ -226,6 +206,26 @@
       });
       if (!user) return;
 
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      // N1: the profiles read itself can fail with 403
+      // password_change_required when the flag was set after this
+      // session started — same redirect, not a blank dashboard.
+      try {
+        if (await window.PulseFit.mustChangePassword()) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+      } catch (err) {
+        if (window.PulseFit.isPasswordChangeRequired(err)) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+        // Any other profiles-read failure: proceed (old behaviour —
+        // 'unknown' means 'no forced change'); the login flow itself
+        // still enforces the flag.
+      }
+
       await this.loadAllMetrics();
       this.bindActions();
     }
@@ -263,8 +263,80 @@
         this.renderRetention(this.retentionData);
         this.renderLatestInvoiceCard(this.invoicesData);
         this.renderPlansManager(this.plansData, canManageBilling);
+        this.loadRecentMessages();
       } catch (err) {
         console.error('[Owner Dashboard] Failed to load metrics:', err);
+      }
+    }
+
+    // Recent WhatsApp messages: joining + renewal confirmations the app
+    // generated. Delivery cannot be confirmed, so each entry carries a
+    // Resend button for when the member never received it.
+    // H7: the preview below shows m.message exactly as the API returns
+    // it. The server now stores/returns the REDACTED message (no
+    // password); this code must never rebuild, un-redact, or log the
+    // message text — it only renders the first two lines, escaped.
+    async loadRecentMessages() {
+      const listEl = document.getElementById('recent-messages-list');
+      if (!listEl) return;
+      try {
+        const messages = await window.PulseFit.recentMessages(20);
+        if (!Array.isArray(messages) || messages.length === 0) {
+          listEl.innerHTML = '<p class="text-sm text-muted-foreground">No messages generated yet. Registration and renewal confirmations will appear here.</p>';
+          return;
+        }
+        listEl.innerHTML = messages.map((m) => {
+          const isRenewal = m.type === 'renewal';
+          const badgeLabel = isRenewal ? 'Renewal' : 'Joining';
+          const badgeStyle = isRenewal
+            ? 'background:#e7f0ff;color:#1d4ed8;'
+            : 'background:#ddf8b4;color:#18321b;';
+          const when = m.created_at
+            ? new Date(m.created_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+            : '';
+          const preview = String(m.message || '').split('\n').slice(0, 2).join(' ');
+          const resentNote = m.resent_count ? ' \u00b7 Resent ' + m.resent_count + 'x' : '';
+          return '<div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px;">' +
+            '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">' +
+            '<div><span style="display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;' + badgeStyle + '">' + badgeLabel + '</span> ' +
+            '<strong style="font-size:14px;">' + this.escapeHtml(m.member_name || '') + '</strong> ' +
+            '<span style="font-size:12px;color:#64748b;">' + this.escapeHtml(m.member_code || '') + '</span></div>' +
+            '<span style="font-size:12px;color:#64748b;white-space:nowrap;">' + this.escapeHtml(when) + '</span></div>' +
+            '<p style="margin:8px 0 0;font-size:13px;line-height:1.5;color:#334155;">' + this.escapeHtml(preview) + '</p>' +
+            '<div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<span style="font-size:12px;color:#64748b;">' + this.escapeHtml(m.invoice_number || '') + this.escapeHtml(resentNote) + '</span>' +
+            '<button type="button" data-resend-message-id="' + this.escapeHtml(m.id) + '" style="padding:8px 12px;background:#25d366;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;">Resend</button>' +
+            '</div></div>';
+        }).join('');
+      } catch (err) {
+        listEl.innerHTML = '<p class="text-sm text-muted-foreground">Could not load recent messages.</p>';
+      }
+    }
+
+    async resendMessage(messageId, button) {
+      if (!messageId) return;
+      if (button) {
+        button.disabled = true;
+        button.textContent = 'Sending...';
+      }
+      try {
+        const payload = await window.PulseFit.resendMessage(messageId);
+        // Open the prefilled chat in this click handler (a user gesture).
+        window.open(payload.url, '_blank');
+        this.openModal(
+          'Confirmation ready to resend',
+          '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the ' + this.escapeHtml(payload.type === 'renewal' ? 'renewal' : 'joining') + ' confirmation for <strong>' + this.escapeHtml(payload.member_name || '') + '</strong>. If it did not open, tap below.</p>' +
+            '<a href="' +
+            this.escapeHtml(payload.url) +
+            '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+        );
+        await this.loadRecentMessages();
+      } catch (err) {
+        if (button) {
+          button.disabled = false;
+          button.textContent = 'Resend';
+        }
+        this.openModal('Could not resend', '<p style="font-size:14px;line-height:1.6;color:#334155;">' + this.escapeHtml(err.message) + '</p>');
       }
     }
 
@@ -302,6 +374,14 @@
                   } else {
                     actionHtml = `<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>`;
                   }
+
+                  // N1: re-issue the member's registration (login) OTP
+                  // — same pill styling as the follow-up action, on
+                  // every member row. Handled by the delegated
+                  // .reissue-otp-btn click in bindActions (§7).
+                  actionHtml +=
+                    ' ' +
+                    `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
 
                   return (
                     '<tr class="border-t border-border">' +
@@ -384,13 +464,26 @@
 
         const fd = new FormData(e.target);
         try {
-          await this.apiCommand('CMD_RENEW_MEMBERSHIP', {
+          const result = await this.apiCommand('CMD_RENEW_MEMBERSHIP', {
             member_id: memberId,
             plan_id: fd.get('plan_id'),
             payment_mode: fd.get('payment_mode')
           });
           this.closeModal();
           await this.loadAllMetrics();
+          // Renewal confirmation on WhatsApp: open the prefilled chat in the
+          // same submit handler (a user gesture, so it is not blocked).
+          // If the popup is blocked, the modal below carries the link.
+          if (result && result.whatsapp && result.whatsapp.url) {
+            window.open(result.whatsapp.url, '_blank');
+            this.openModal(
+              'Membership renewed — send the confirmation',
+              '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the renewal message and invoice link. If it did not open, tap below.</p>' +
+                '<a href="' +
+                this.escapeHtml(result.whatsapp.url) +
+                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+            );
+          }
         } catch (err) {
           errBox.textContent = err.message;
           errBox.style.display = 'block';
@@ -904,6 +997,23 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
             await this.handleFollowUp(followUpBtn);
           }
         }
+
+        const reissueOtpBtn = e.target.closest('.reissue-otp-btn');
+        if (reissueOtpBtn) {
+          e.preventDefault();
+          this.openReissueOtpModal(
+            reissueOtpBtn.getAttribute('data-member-id'),
+            reissueOtpBtn.getAttribute('data-member-name') || 'Member'
+          );
+          return;
+        }
+
+        const resendBtn = e.target.closest('[data-resend-message-id]');
+        if (resendBtn) {
+          e.preventDefault();
+          await this.resendMessage(resendBtn.getAttribute('data-resend-message-id'), resendBtn);
+          return;
+        }
       });
 
       // 8. YoY Chart toggles (12m / 6m)
@@ -956,7 +1066,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       const logoutBtn = document.getElementById('logout-btn');
       if (logoutBtn) {
         logoutBtn.addEventListener('click', () => {
-          this.logout('/index.html');
+          this.logout('./index.html');
         });
       }
     }
@@ -1012,7 +1122,8 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '<label style="font-size:13px;font-weight:600;color:#334155;">Full Name<input name="full_name" type="text" required style="' + fieldStyle + '" placeholder="e.g. Kabir Nair"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
-        '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" required value="Member@123" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Date of Birth<input name="date_of_birth" type="date" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Optional — needed for phone + date-of-birth password reset.</span></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" placeholder="Leave blank for a generated password" style="' + fieldStyle + '"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Payment Mode<select name="payment_mode" style="' + fieldStyle + '"><option value="UPI">UPI</option><option value="Card">Card</option><option value="Cash">Cash</option></select></label>' +
@@ -1034,11 +1145,35 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
 
         const fd = new FormData(form);
         const params = Object.fromEntries(fd.entries());
+        // H2: a blank Initial Password sends NO password field — the
+        // server generates a random temporary password (forced change
+        // on first login). Only a typed password is sent.
+        if (!params.password) delete params.password;
+        // Same treatment for an optional Date of Birth: a blank field
+        // sends nothing, so registration never blocks on it. A member
+        // without a DOB simply cannot use phone + DOB forgot-password
+        // until one is set (see the helper text on the field).
+        if (!params.date_of_birth) delete params.date_of_birth;
 
         try {
-          await this.apiCommand('CMD_ADD_MEMBER', params);
+          const result = await this.apiCommand('CMD_ADD_MEMBER', params);
           this.closeModal();
           await this.loadAllMetrics();
+          // Registration confirmation on WhatsApp: open the prefilled chat in
+          // the same submit handler (a user gesture, so it is not blocked).
+          // If the popup is blocked, the modal below carries the link.
+          if (result && result.whatsapp && result.whatsapp.url) {
+            window.open(result.whatsapp.url, '_blank');
+            this.openModal(
+              'Member registered — send the confirmation',
+              '<p style="font-size:14px;line-height:1.6;color:#334155;">WhatsApp should have opened with the welcome message and invoice link for <strong>' +
+                this.escapeHtml(result.member_code || '') +
+                '</strong>. If it did not open, tap below.</p>' +
+                '<a href="' +
+                this.escapeHtml(result.whatsapp.url) +
+                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+            );
+          }
         } catch (err) {
           errBox.textContent = err.message;
           errBox.style.display = 'block';
@@ -1164,6 +1299,117 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           new CustomEvent('renew', { bubbles: true, detail: { memberId, memberName } })
         );
         this.openRenewMemberModal(memberId, memberName);
+      });
+    }
+
+    // N1: copy helper for the re-issue OTP result modal (Clipboard API
+    // with a textarea fallback for older browsers / non-secure contexts).
+    copyTextToClipboard(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+      }
+      return new Promise((resolve, reject) => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) resolve();
+          else reject(new Error('Copy failed'));
+        } catch (e) {
+          document.body.removeChild(ta);
+          reject(e);
+        }
+      });
+    }
+
+    // N1: re-issue a member's registration (login) OTP. Confirm-then-call
+    // modal, following the openExpiredConfirmModal shape: a confirm step
+    // (the old OTP stops working; the new one is valid for 7 days), then
+    // CMD_REISSUE_MEMBER_OTP via window.PulseFit.reissueMemberOtp(). On
+    // success a result modal shows the fresh OTP + its expiry with Copy
+    // buttons, so the owner can paste it into WhatsApp (the command
+    // returns no prefilled WhatsApp link). Errors (member not found,
+    // rate-limited) stay in this modal's error box, renew-modal style.
+    openReissueOtpModal(memberId, memberName) {
+      const bodyHtml =
+        `<div style="display:grid;gap:16px;font-size:14px;color:#334155;">` +
+        `<div id="pf-reissue-otp-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>` +
+        `<p style="margin:0;">This issues a new login OTP for <strong>${this.escapeHtml(memberName)}</strong>. The OTP is valid for 7 days, and the previous OTP stops working as soon as the new one is issued.</p>` +
+        `<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">` +
+        `<button type="button" id="pf-reissue-otp-back-btn" style="padding:10px 16px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Go back</button>` +
+        `<button type="button" id="pf-reissue-otp-confirm-btn" style="padding:10px 16px;border:none;background:#047857;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Re-issue OTP</button>` +
+        `</div>` +
+        `</div>`;
+
+      this.openModal('Re-issue login OTP', bodyHtml);
+
+      document.getElementById('pf-reissue-otp-back-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        this.closeModal();
+      });
+
+      document.getElementById('pf-reissue-otp-confirm-btn').addEventListener('click', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('pf-reissue-otp-confirm-btn');
+        const errBox = document.getElementById('pf-reissue-otp-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Issuing...';
+        try {
+          const result = await window.PulseFit.reissueMemberOtp(memberId);
+          const otp = (result && result.otp) || '';
+          const expiresAt = result && result.otp_expires_at ? new Date(result.otp_expires_at) : null;
+          const expiryText = expiresAt && !isNaN(expiresAt)
+            ? expiresAt.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+            : 'in 7 days';
+          const daysLeft = expiresAt && !isNaN(expiresAt)
+            ? Math.max(1, Math.ceil((expiresAt - Date.now()) / 86400000))
+            : 7;
+          const waText =
+            'Hi ' + memberName + ', your new PulseFit login OTP is ' + otp + '.' +
+            ' It is valid until ' + expiryText + '.' +
+            ' Sign in with this OTP, then set a new password.';
+          this.closeModal();
+          this.openModal(
+            'New login OTP issued',
+            '<div style="display:grid;gap:14px;font-size:14px;color:#334155;">' +
+            '<p style="margin:0;">Share this OTP with <strong>' + this.escapeHtml(memberName) + '</strong> on WhatsApp. The previous OTP no longer works.</p>' +
+            '<div><p style="margin:0 0 6px;font-size:13px;font-weight:600;color:#334155;">Login OTP</p>' +
+            '<div style="display:flex;gap:8px;align-items:stretch;">' +
+            '<code id="pf-reissue-otp-value" style="flex:1;padding:12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font-size:20px;font-weight:700;letter-spacing:2px;text-align:center;color:#0f172a;overflow-wrap:anywhere;">' + this.escapeHtml(otp) + '</code>' +
+            '<button type="button" id="pf-copy-otp-btn" style="padding:10px 14px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;white-space:nowrap;">Copy OTP</button>' +
+            '</div></div>' +
+            '<p style="margin:0;font-size:13px;color:#475569;">Valid for ' + daysLeft + ' day' + (daysLeft === 1 ? '' : 's') + ', until <strong>' + this.escapeHtml(expiryText) + '</strong>.</p>' +
+            '<button type="button" id="pf-copy-wa-btn" style="padding:11px;background:#25d366;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Copy WhatsApp message</button>' +
+            '</div>'
+          );
+          const armCopy = (btnId, text, doneLabel) => {
+            const copyBtn = document.getElementById(btnId);
+            if (!copyBtn) return;
+            copyBtn.addEventListener('click', async () => {
+              const original = copyBtn.textContent;
+              try {
+                await this.copyTextToClipboard(text);
+                copyBtn.textContent = doneLabel;
+              } catch (err) {
+                copyBtn.textContent = 'Copy failed — select the text manually';
+              }
+              setTimeout(() => { copyBtn.textContent = original; }, 2000);
+            });
+          };
+          armCopy('pf-copy-otp-btn', otp, 'Copied!');
+          armCopy('pf-copy-wa-btn', waText, 'Copied!');
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Re-issue OTP';
+        }
       });
     }
 

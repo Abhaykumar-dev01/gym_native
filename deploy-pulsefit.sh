@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+# ============================================================================
+# deploy-pulsefit.sh — auto-deploy PulseFit to Supabase, driven by a .env file
+#
+# Everything here runs through `npx supabase` — no separate API token needed.
+# The only values in .env are things you already have: the project ref,
+# the anon + service_role keys, the database password, and (optionally)
+# the Vercel URL.
+#
+# What it runs (Phases 1-8 of the deploy guide):
+#   Phase 1  - checks the project is reachable (the project must already
+#              exist in the dashboard; this script does not create it)
+#   Phase 2  - runs the migrations with `npx supabase db push --remote`,
+#              in the RIGHT order (001, 005, 002, 006, 003, 007)
+#   Phase 2b - enables pg_cron + pg_net (a small 000_extensions.sql
+#              migration the script creates — see below)
+#   Phase 3  - pulls the 11 Edge Functions from GitHub if they are missing,
+#              then runs `npx supabase functions deploy`
+#   Phase 4  - sets all Edge Function secrets with `npx supabase secrets set`
+#   Phase 5  - runs 004_cron.sql (the nightly cron job) with db push
+#   Phase 6  - builds frontend/supabase-config.js from .env, commits and
+#              pushes it (this triggers the Vercel redeploy), sets
+#              FRONTEND_URL if you filled it in
+#   Phase 7  - runs the seed (twice, to prove it is idempotent)
+#   Phase 8  - automated smoke checks (functions list, owner sign-in,
+#              direct-grant 401 check) + prints the manual checklist
+#
+# How the migrations get the right order (db push alone can't do it):
+#   `db push` applies every migration file in the folder, in filename
+#   order — but this project needs 001, 005, 002, 006, 003, 007 (003
+#   needs the sequence created in 005) and 004 last. So the script runs
+#   db push in stages, temporarily moving the not-yet-wanted files out
+#   of supabase/migrations/ and moving them back after each push. The
+#   files themselves are never renamed, so the migration history table
+#   records the true versions (001-007) and a later db push correctly
+#   sees them as applied. Every push uses --include-all, because later
+#   stages apply files with SMALLER version numbers than ones already
+#   applied (e.g. 002 after 005), which db push skips by default.
+#   If the script fails mid-stage, a cleanup trap moves every file back
+#   and restores 004, so the folder is never left in a staged state.
+#   (Re-running a stage is safe: these migration files are written to
+#   be re-runnable — IF NOT EXISTS / DROP ... IF EXISTS / CREATE OR
+#   REPLACE — so if you already ran one in the SQL editor, the push
+#   just applies it again harmlessly.)
+#
+# Extensions: pg_cron + pg_net are enabled by a real migration file the
+#   script creates once — supabase/migrations/000_extensions.sql
+#   (CREATE EXTENSION IF NOT EXISTS ...). It is committed with the rest
+#   in Phase 6, so the repo and the database stay in step.
+#
+# One-step run (this script lives in the repo itself):
+#   git clone --branch postgres-supabase https://github.com/Abhaykumar-dev01/gym_native.git
+#   cd gym_native
+#   bash deploy-pulsefit.sh
+# If .env is missing, the script asks for the 3 values (anon key,
+# service_role key, database password) and creates it — nothing else
+# to set up first. If .env already exists, it is used as-is.
+#
+# Non-interactive mode (for CI, e.g. GitHub Actions):
+#   bash deploy-pulsefit.sh --yes
+# Skips the confirmation prompt and never asks for .env values — everything
+# must already be set (in .env or the environment). Long-lived secrets
+# (ENCRYPTION_KEY, SEED_TOKEN, NIGHTLY_JOB_SECRET, the SEED_*_PASSWORDs)
+# are never generated in this mode: a CI runner's .env is thrown away
+# after the run, and regenerating them would stop matching the live
+# project (the encryption key would no longer decrypt existing data, the
+# cron job would call with the wrong secret, the seed passwords would
+# stop matching the accounts). Set them once — run locally first (the
+# script generates them and saves them to .env), then copy them from
+# .env into the CI secrets.
+#
+# Behaviour:
+#   - Stops at the first error (set -e). Fix the error, run it again —
+#     finished steps are recorded in .deploy-state/ and skipped on re-run.
+#   - Values the script generates (ENCRYPTION_KEY, SEED_TOKEN,
+#     NIGHTLY_JOB_SECRET, and any blank seed passwords) are written back
+#     into .env, so a re-run reuses them instead of generating new ones.
+#   - .env is added to .gitignore automatically. Never commit it.
+# ============================================================================
+set -euo pipefail
+
+# --- args -------------------------------------------------------------------
+# --yes: non-interactive mode (for CI, e.g. GitHub Actions). Skips the
+# confirmation prompt and never asks for .env values — everything must
+# already be set (in .env or the environment). See the header.
+NONINTERACTIVE=false
+for arg in "$@"; do
+  case "$arg" in
+    --yes|-y) NONINTERACTIVE=true ;;
+    --help|-h)
+      echo "Usage: bash deploy-pulsefit.sh [--yes]"
+      echo "  --yes   non-interactive mode (CI): no prompts, no questions;"
+      echo "          all values must already be set in .env or the environment."
+      exit 0 ;;
+    *) echo "ERROR: unknown argument: $arg (only --yes is supported)"; exit 1 ;;
+  esac
+done
+
+REPO="Abhaykumar-dev01/gym_native"
+BRANCH="postgres-supabase"
+TMPDIR="$(mktemp -d)"
+HOLD="$TMPDIR/hold"
+mkdir -p "$HOLD"
+
+# Restore any migration files moved out of the way, and restore 004 if its
+# placeholders were temporarily filled in. Runs on every exit (success or
+# failure), so a failed push never leaves the folder in a staged state.
+cleanup() {
+  if [ -d "$HOLD" ]; then
+    mv "$HOLD"/*.sql supabase/migrations/ 2>/dev/null || true
+  fi
+  if [ -f "$TMPDIR/004_backup.sql" ]; then
+    cp "$TMPDIR/004_backup.sql" supabase/migrations/004_cron.sql 2>/dev/null || true
+  fi
+  rm -rf "$TMPDIR"
+}
+trap cleanup EXIT
+
+# --- helpers ---------------------------------------------------------------
+step_done() { [ -f ".deploy-state/$1.done" ]; }
+mark_done() { mkdir -p .deploy-state; touch ".deploy-state/$1.done"; }
+
+# Generate a 12-char password: 3 upper + 3 lower + 3 digits + 3 symbols.
+gen_password() {
+  local up low dig sym all
+  up=$(tr -dc 'A-Z' < /dev/urandom | head -c 3)
+  low=$(tr -dc 'a-z' < /dev/urandom | head -c 3)
+  dig=$(tr -dc '0-9' < /dev/urandom | head -c 3)
+  sym=$(tr -dc '!@#$%^&*' < /dev/urandom | head -c 3)
+  all="${up}${low}${dig}${sym}"
+  echo "$all" | fold -w1 | shuf | tr -d '\n'
+  echo
+}
+
+# If $1 is empty in .env, generate a value with $2, write it back to .env.
+# In --yes mode this never generates: a CI runner's .env is thrown away
+# after the run, so a regenerated value would stop matching the live
+# project. Set it once (run locally first, then copy it from .env into
+# the CI secrets).
+ensure_generated() {
+  local var="$1" generator="$2" value
+  value="${!var:-}"
+  if [ -z "$value" ]; then
+    if [ "$NONINTERACTIVE" = true ]; then
+      echo "ERROR: $var is not set, and --yes mode never generates long-lived secrets."
+      echo "Set it once: run this script locally (it generates the value and saves it"
+      echo "to .env), then copy it into the CI secrets and run again."
+      exit 1
+    fi
+    value="$($generator)"
+    printf "%s='%s'\n" "$var" "$value" >> .env
+    export "$var=$value"
+    echo "  generated $var and saved it to .env"
+  fi
+}
+
+# Push whatever migration files are currently in supabase/migrations/.
+# --remote = the linked project; --include-all = also apply files with a
+# smaller version than ones already applied (needed from stage B on);
+# --skip-vault = don't touch Vault secrets from config.toml.
+db_push() {
+  local label="$1"
+  echo "  pushing: $label"
+  npx --yes supabase db push --remote --include-all --skip-vault --password "$SUPABASE_DB_PASSWORD"
+  echo "  OK: $label"
+}
+
+# Move files out of the migrations folder into the hold dir.
+hold_back() {
+  local f
+  for f in "$@"; do
+    if [ ! -f "supabase/migrations/$f" ]; then
+      echo "ERROR: migration file missing: supabase/migrations/$f"
+      exit 1
+    fi
+    mv "supabase/migrations/$f" "$HOLD"/
+  done
+}
+# Move everything back from the hold dir.
+restore_all() { mv "$HOLD"/*.sql supabase/migrations/ 2>/dev/null || true; }
+
+# --- 0. find the repo root and load .env ------------------------------------
+if git rev-parse --show-toplevel >/dev/null 2>&1; then
+  cd "$(git rev-parse --show-toplevel)"
+fi
+echo "Working in: $(pwd)"
+
+# No .env yet? In interactive mode, create it by asking for the 3 values
+# from the dashboard. In --yes mode, use the environment (CI secrets) instead.
+if [ ! -f .env ]; then
+  if [ "$NONINTERACTIVE" = true ]; then
+    echo "No .env file — using values from the environment (CI secrets)."
+  else
+  echo "No .env file found — let's create it. You'll paste 3 values from the Supabase dashboard"
+  echo "(Dashboard -> Project Settings -> API for the keys; the database password is the one"
+  echo "you set when creating the project)."
+  read -r -p "Project ref [smfdemimjawohgasedrh]: " _ref
+  _ref="${_ref:-smfdemimjawohgasedrh}"
+  read -r -p "Supabase anon key (anon public): " _anon
+  read -r -p "Supabase service_role key: " _service
+  read -r -s -p "Database password: " _dbpw; echo ""
+  read -r -p "Vercel URL (optional, Enter to skip): " _frontend
+  if [ -z "$_anon" ] || [ -z "$_service" ] || [ -z "$_dbpw" ]; then
+    echo "ERROR: the anon key, service_role key and database password are all required."
+    echo "Run the script again when you have them."
+    exit 1
+  fi
+  {
+    printf "SUPABASE_PROJECT_REF=%q\n" "$_ref"
+    printf "SUPABASE_URL=%q\n" "https://$_ref.supabase.co"
+    printf "SUPABASE_ANON_KEY=%q\n" "$_anon"
+    printf "SUPABASE_SERVICE_ROLE_KEY=%q\n" "$_service"
+    printf "SUPABASE_DB_PASSWORD=%q\n" "$_dbpw"
+    printf "FRONTEND_URL=%q\n" "$_frontend"
+  } > .env
+  echo "  OK: .env created (it is git-ignored — never commit it)"
+  fi
+fi
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
+
+PROJECT_REF="${SUPABASE_PROJECT_REF:-smfdemimjawohgasedrh}"
+SUPABASE_URL="${SUPABASE_URL:-https://$PROJECT_REF.supabase.co}"
+for v in SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY SUPABASE_DB_PASSWORD; do
+  if [ -z "${!v:-}" ]; then
+    echo "ERROR: $v is empty in .env. Fill it in (see .env.example for where it comes from)."
+    exit 1
+  fi
+done
+
+echo ""
+echo "This will deploy PulseFit to project: $PROJECT_REF"
+echo "Target: $SUPABASE_URL"
+if [ "$NONINTERACTIVE" = true ]; then
+  echo "(--yes: continuing without asking)"
+else
+  read -r -p "Continue? [y/N] " answer
+  case "$answer" in
+    y|Y) ;;
+    *) echo "Stopped. Nothing was changed."; exit 0 ;;
+  esac
+fi
+
+# --- prerequisites ----------------------------------------------------------
+for cmd in node npx curl git openssl; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: '$cmd' is not installed. Install it, then run this script again."; exit 1; }
+done
+
+# Keep secrets out of git.
+for entry in .env .deploy-state/; do
+  grep -qxF "$entry" .gitignore 2>/dev/null || echo "$entry" >> .gitignore
+done
+
+# --- Phase 1: project reachable ---------------------------------------------
+echo ""
+echo "== Phase 1: checking the project =="
+code=$(curl -sS -o /dev/null -w "%{http_code}" "$SUPABASE_URL/auth/v1/health")
+if [ "$code" != "200" ]; then
+  echo "ERROR: the project did not answer at $SUPABASE_URL (HTTP $code)."
+  echo "Check SUPABASE_PROJECT_REF / SUPABASE_URL in .env, and that the project exists."
+  exit 1
+fi
+echo "  OK: project is reachable"
+
+# --- link the CLI to the project (skip if already linked) -------------------
+if [ -f "supabase/.temp/project-ref" ]; then
+  echo "  OK: CLI already linked to $(cat supabase/.temp/project-ref)"
+else
+  echo "Linking the CLI to the project (direct connection, for migrations)..."
+  export SUPABASE_DB_PASSWORD
+  npx --yes supabase link --project-ref "$PROJECT_REF" --skip-pooler
+fi
+
+# --- Phase 2: migrations, in the correct order ------------------------------
+echo ""
+echo "== Phase 2: running migrations in order (001, 005, 002, 006, 003, 007) =="
+
+# Extensions first, as a real migration file (version 000 sorts before 001).
+if [ ! -f supabase/migrations/000_extensions.sql ]; then
+  cat > supabase/migrations/000_extensions.sql <<'EOF'
+-- PulseFit — migration 000: extensions (created by deploy-pulsefit.sh)
+-- Enables pg_cron + pg_net so the 004 cron job can call the nightly Edge Function.
+-- Runs first (version 000 sorts before 001). Safe to re-run (IF NOT EXISTS).
+CREATE EXTENSION IF NOT EXISTS pg_cron;
+CREATE EXTENSION IF NOT EXISTS pg_net;
+EOF
+  echo "  created supabase/migrations/000_extensions.sql"
+fi
+
+# Stage A: 000, 001, 005
+if ! step_done "migration-stage-a"; then
+  hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql
+  db_push "000 extensions, 001 schema, 005 login attempts"
+  restore_all
+  mark_done "migration-stage-a"
+else
+  echo "  skip: stage A (already done)"
+fi
+
+# Stage B: 002, 006
+if ! step_done "migration-stage-b"; then
+  hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql
+  db_push "002 RLS, 006 OTP expiry"
+  restore_all
+  mark_done "migration-stage-b"
+else
+  echo "  skip: stage B (already done)"
+fi
+
+# Stage C: 003, 007
+if ! step_done "migration-stage-c"; then
+  hold_back 004_cron.sql
+  db_push "003 RPCs, 007 app sessions"
+  restore_all
+  mark_done "migration-stage-c"
+else
+  echo "  skip: stage C (already done)"
+fi
+
+# Reload the PostgREST schema cache. (Hosted Supabase also reloads it
+# automatically after DDL, so if this step fails it is only a warning.)
+if ! step_done "pgrst-reload"; then
+  echo "  reloading the PostgREST schema cache..."
+  npx --yes supabase db execute --remote --sql "NOTIFY pgrst, 'reload schema';" \
+    || echo "  NOTE: the reload command did not run — the platform reloads the cache after DDL anyway."
+  mark_done "pgrst-reload"
+fi
+
+# --- Phase 3: functions ------------------------------------------------------
+echo ""
+echo "== Phase 3: deploying Edge Functions =="
+if [ ! -d "supabase/functions" ] || [ -z "$(ls -A supabase/functions 2>/dev/null)" ]; then
+  echo "Functions folder missing — pulling it from GitHub..."
+  curl -sS -L -o "$TMPDIR/repo.tar.gz" "https://codeload.github.com/$REPO/tar.gz/refs/heads/$BRANCH"
+  tar -xzf "$TMPDIR/repo.tar.gz" -C "$TMPDIR"
+  SRC="$TMPDIR/gym_native-$BRANCH/supabase"
+  mkdir -p supabase/functions
+  cp -r "$SRC/functions/." supabase/functions/
+  cp "$SRC/config.toml" supabase/config.toml
+  echo "  OK: pulled $(ls -d supabase/functions/*/ | wc -l) function folders from GitHub"
+fi
+if ! step_done "functions-deploy"; then
+  npx --yes supabase functions deploy
+  mark_done "functions-deploy"
+else
+  echo "  skip: functions deploy (already done — delete .deploy-state/functions-deploy.done to force it)"
+fi
+
+# --- Phase 4: secrets --------------------------------------------------------
+echo ""
+echo "== Phase 4: setting Edge Function secrets =="
+ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
+ensure_generated SEED_TOKEN "openssl rand -hex 16"
+ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
+ensure_generated SEED_OWNER_PASSWORD gen_password
+ensure_generated SEED_KIOSK_PASSWORD gen_password
+ensure_generated SEED_STAFF_PASSWORD gen_password
+ensure_generated SEED_MEMBER_PASSWORD gen_password
+
+npx --yes supabase secrets set \
+  "SUPABASE_URL=$SUPABASE_URL" \
+  "SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY" \
+  "SUPABASE_SERVICE_ROLE_KEY=$SUPABASE_SERVICE_ROLE_KEY" \
+  "ENCRYPTION_KEY=$ENCRYPTION_KEY" \
+  "SEED_TOKEN=$SEED_TOKEN" \
+  "SEED_OWNER_PASSWORD=$SEED_OWNER_PASSWORD" \
+  "SEED_KIOSK_PASSWORD=$SEED_KIOSK_PASSWORD" \
+  "SEED_STAFF_PASSWORD=$SEED_STAFF_PASSWORD" \
+  "SEED_MEMBER_PASSWORD=$SEED_MEMBER_PASSWORD" \
+  "PUBLIC_URL=${PUBLIC_URL:-$SUPABASE_URL}" \
+  "NIGHTLY_JOB_SECRET=$NIGHTLY_JOB_SECRET"
+if [ -n "${FRONTEND_URL:-}" ]; then
+  npx --yes supabase secrets set "FRONTEND_URL=$FRONTEND_URL"
+fi
+if [ -n "${REGISTRATION_OTP_TTL_SECONDS:-}" ]; then
+  npx --yes supabase secrets set "REGISTRATION_OTP_TTL_SECONDS=$REGISTRATION_OTP_TTL_SECONDS"
+fi
+echo "  OK: secrets set"
+
+# --- Phase 5: cron job (004, last) -------------------------------------------
+echo ""
+echo "== Phase 5: creating the nightly cron job (004) =="
+if ! step_done "migration-004"; then
+  cp supabase/migrations/004_cron.sql "$TMPDIR/004_backup.sql"
+  sed -e "s|<PROJECT_REF>|$PROJECT_REF|g" \
+      -e "s|<NIGHTLY_JOB_SECRET>|$NIGHTLY_JOB_SECRET|g" \
+      supabase/migrations/004_cron.sql > "$TMPDIR/004_filled.sql"
+  mv "$TMPDIR/004_filled.sql" supabase/migrations/004_cron.sql
+  db_push "004 cron job"
+  # Restore the placeholder version right away (the cleanup trap does it too).
+  cp "$TMPDIR/004_backup.sql" supabase/migrations/004_cron.sql
+  rm -f "$TMPDIR/004_backup.sql"
+  mark_done "migration-004"
+else
+  echo "  skip: 004_cron (already done)"
+fi
+
+# --- Phase 6: frontend config + push ----------------------------------------
+echo ""
+echo "== Phase 6: frontend config =="
+if [ -n "${FRONTEND_URL:-}" ]; then
+  echo "  FRONTEND_URL is set ($FRONTEND_URL) — already included in the secrets above."
+else
+  echo "  NOTE: FRONTEND_URL is empty in .env, so the CORS secret was not set."
+  echo "  Fill it in after Vercel gives you the URL, then re-run this script."
+fi
+if [ -f frontend/supabase-config.example.js ]; then
+  sed -e "s|https://YOUR_PROJECT_REF.supabase.co|$SUPABASE_URL|g" \
+      -e "s|YOUR_ANON_KEY|$SUPABASE_ANON_KEY|g" \
+      frontend/supabase-config.example.js > frontend/supabase-config.js
+  echo "  OK: frontend/supabase-config.js built from .env"
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    # The anon key is public by design (RLS is the real protection), and
+    # Vercel deploys from GitHub, so this file must be in the repo.
+    # The service_role key is NEVER in this file.
+    git add -f frontend/supabase-config.js
+    git add supabase/migrations/000_extensions.sql
+    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy) [skip ci]" 2>/dev/null || echo "  (nothing new to commit)"
+    git push
+    echo "  OK: pushed — Vercel will redeploy the frontend"
+  else
+    echo "  NOTE: not inside a git repo, so the files were built but not pushed."
+    echo "  Copy frontend/supabase-config.js and supabase/migrations/000_extensions.sql into your repo and push them yourself."
+  fi
+else
+  echo "  NOTE: frontend/supabase-config.example.js not found — skipped. Build the file by hand (see the deploy guide, Phase 6)."
+fi
+
+# --- Phase 7: seed ------------------------------------------------------------
+echo ""
+echo "== Phase 7: seeding =="
+seed_once() {
+  curl -sS -o "$TMPDIR/seed-out.json" -w "%{http_code}" -X POST \
+    "$SUPABASE_URL/functions/v1/seed" \
+    -H "apikey: $SUPABASE_ANON_KEY" \
+    -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+    -H "x-seed-token: $SEED_TOKEN" \
+    -H "Content-Type: application/json" -d '{}'
+}
+code=$(seed_once)
+if [ "$code" != "201" ]; then
+  echo "FAILED: seed returned HTTP $code"
+  cat "$TMPDIR/seed-out.json"; echo ""
+  exit 1
+fi
+echo "  first seed run: 201"
+cat "$TMPDIR/seed-out.json"; echo ""
+code=$(seed_once)
+if [ "$code" != "201" ]; then
+  echo "FAILED: second seed run returned HTTP $code"
+  cat "$TMPDIR/seed-out.json"; echo ""
+  exit 1
+fi
+echo "  second seed run: 201 (same counts = idempotent, passwords not reset)"
+cat "$TMPDIR/seed-out.json"; echo ""
+
+# --- Phase 8: smoke checks ----------------------------------------------------
+echo ""
+echo "== Phase 8: smoke checks =="
+npx --yes supabase functions list > "$TMPDIR/fn-list.txt" 2>&1
+missing=""
+for f in login seed qr-checkin qr-payload register-member renew-member messages invoice-view nightly-job command audit-log; do
+  grep -q "$f" "$TMPDIR/fn-list.txt" || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+  echo "FAILED: these functions are missing from the live list:$missing"
+  exit 1
+fi
+echo "  OK: all 11 functions are live"
+
+# Owner sign-in through the login function (proves seed + login + session allowlist).
+login_code=$(curl -sS -o "$TMPDIR/login-out.json" -w "%{http_code}" -X POST \
+  "$SUPABASE_URL/functions/v1/login" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"email\":\"owner@gym.com\",\"password\":\"$SEED_OWNER_PASSWORD\"}")
+if [ "$login_code" != "200" ] || ! grep -q "access_token" "$TMPDIR/login-out.json"; then
+  echo "FAILED: owner sign-in returned HTTP $login_code"
+  cat "$TMPDIR/login-out.json"; echo ""
+  exit 1
+fi
+echo "  OK: owner@gym.com signed in through the login function (200 + access_token)"
+
+# Direct-grant token must be rejected by the session allowlist (C1 check).
+direct_token=$(curl -sS -X POST \
+  "$SUPABASE_URL/auth/v1/token?grant_type=password" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"email\":\"owner@gym.com\",\"password\":\"$SEED_OWNER_PASSWORD\"}" \
+  | node -e 'let d="";process.stdin.on("data",c=>{d+=c;}).on("end",()=>{try{process.stdout.write(JSON.parse(d).access_token||"");}catch(e){process.stdout.write("");}});')
+if [ -z "$direct_token" ]; then
+  echo "  NOTE: could not mint a direct-grant token to test with — skipping the 401 check."
+else
+  code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
+    "$SUPABASE_URL/functions/v1/login" \
+    -H "apikey: $SUPABASE_ANON_KEY" \
+    -H "Authorization: Bearer $direct_token" \
+    -H "Content-Type: application/json" \
+    -d '{"action":"revoke-session"}')
+  if [ "$code" != "401" ]; then
+    echo "WARNING: direct-grant session was NOT rejected (HTTP $code, expected 401)."
+    echo "The session allowlist may not be active — check the 007 migration and the login function logs."
+  else
+    echo "  OK: direct-grant session rejected with 401 (session allowlist working)"
+  fi
+fi
+
+# --- done ---------------------------------------------------------------------
+echo ""
+echo "================ DEPLOY FINISHED ================"
+echo "Seed accounts (passwords are also saved in .env):"
+echo "  owner:  owner@gym.com  / \$SEED_OWNER_PASSWORD"
+echo "  kiosk:  kiosk@gym.com  / \$SEED_KIOSK_PASSWORD"
+echo "  staff:  staff@gym.com  / \$SEED_STAFF_PASSWORD"
+echo "  member: member@gym.com / \$SEED_MEMBER_PASSWORD"
+echo ""
+echo "Still to do by hand (from the deploy guide):"
+echo "  1. Dashboard -> Authentication -> Sign In / Providers -> Email:"
+echo "     minimum password length 12 + lowercase + uppercase + digits + symbols."
+echo "  2. Dashboard -> Authentication -> URL Configuration: set the Site URL"
+echo "     and Redirect URLs to your Vercel URL once you have it."
+echo "  3. The rest of the Phase 8 checklist: sign in as each role, check Maya"
+echo "     sees zero of Aarav's rows, kiosk sees zero member rows, 6 wrong"
+echo "     passwords get rate-limited, and a guest pass fails on second redeem."

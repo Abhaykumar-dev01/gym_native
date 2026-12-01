@@ -1,0 +1,12 @@
+# Copy this file to members.csv and replace the rows with your real members.
+# Do NOT run the script on this template file itself — it will refuse.
+# Columns: full_name, phone, email, date_of_birth, plan_name, start_date, expiry_date, payment_mode
+#   full_name, phone, plan_name — required.
+#   email — if blank, the script uses <phone>@import.local as a placeholder.
+#   date_of_birth — YYYY-MM-DD, optional. Needed for forgot-password (phone + DOB).
+#   plan_name — must match a plan name in the database exactly (e.g. Annual Pro).
+#   start_date, expiry_date — YYYY-MM-DD, optional. Blank = fresh term from today.
+#   payment_mode — UPI or Cash (default UPI).
+full_name,phone,email,date_of_birth,plan_name,start_date,expiry_date,payment_mode
+Example Member One,9876500001,example1@example.com,1998-05-14,Annual Pro,2026-01-15,2027-01-14,UPI
+Example Member Two,9876500002,,2001-09-02,Annual Pro,2026-06-01,2027-05-31,Cash

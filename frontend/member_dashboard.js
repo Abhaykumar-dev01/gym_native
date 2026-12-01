@@ -1,5 +1,5 @@
 (function () {
-  const API_BASE_URL = 'http://localhost:3000/api';
+  // API access is via window.PulseFit (supabase-client.js) - no local base URL.
 
   class PulseFitMemberPortal {
     constructor() {
@@ -8,46 +8,34 @@
       this.init();
     }
 
-    // CQRS Read Gateway (/api/query)
+    // CQRS Read Gateway (was POST /api/query) - now a PostgREST RPC call
+    // via the shared helper, which returns the RPC result directly.
     async executeQuery(queryCode, params = {}) {
-      const res = await fetch(`${API_BASE_URL}/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ queryCode, params })
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || `Query ${queryCode} failed`);
-      }
-      return json.data;
+      return window.PulseFit.query(queryCode, params);
     }
 
-    // CQRS Write Gateway (/api/command)
+    // CQRS Write Gateway (was POST /api/command) - now the `command`
+    // Edge Function via the shared helper. Returns the command result.
     async executeCommand(commandCode, params = {}) {
-      const res = await fetch(`${API_BASE_URL}/command`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ commandCode, params })
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || `Command ${commandCode} failed`);
-      }
-      return json.data;
+      return window.PulseFit.command(commandCode, params);
     }
 
-    // REST Helper for Real-Time Operational & Auth Routes
+    // REST Helper - routes the old backend paths to their Supabase
+    // equivalents via the shared helper (see supabase-client.js).
     async callRest(path, options = {}) {
-      const res = await fetch(`${API_BASE_URL}${path}`, {
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-        ...options
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `REST ${path} failed`);
-      return data;
+      if (path === '/auth/me') {
+        return { user: await window.PulseFit.currentUser() };
+      }
+      if (path === '/auth/logout') {
+        await window.PulseFit.signOut();
+        return {};
+      }
+      if (path === '/attendance/member-checkin') {
+        // Member QR scan: the member is taken from the session JWT.
+        const body = options.body ? JSON.parse(options.body) : {};
+        return window.PulseFit.qrCheckin(body);
+      }
+      throw new Error('Unknown REST path: ' + path);
     }
 
     setupMemberUI() {
@@ -111,6 +99,25 @@
     async init() {
       const user = await this.enforceMemberAuth();
       if (!user) return;
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      // N1: the profiles read itself can fail with 403
+      // password_change_required when the flag was set after this
+      // session started — same redirect, not a blank dashboard.
+      try {
+        if (await window.PulseFit.mustChangePassword()) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+      } catch (err) {
+        if (window.PulseFit.isPasswordChangeRequired(err)) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+        // Any other profiles-read failure: proceed (old behaviour —
+        // 'unknown' means 'no forced change'); the login flow itself
+        // still enforces the flag.
+      }
       await this.loadPortalData();
       this.bindActions();
     }
@@ -119,12 +126,12 @@
       try {
         const { user } = await this.callRest('/auth/me', { method: 'GET' });
         if (!user || user.userType !== 'member') {
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
           return null;
         }
         return user;
       } catch (err) {
-        window.location.replace('/index.html');
+        window.location.replace('./index.html');
         return null;
       }
     }
@@ -178,9 +185,14 @@
                 <input type="number" name="height_cm" min="100" max="250" value="${fp.height_cm || 170}"
                   class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
               </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-muted-foreground">Weight (kg)</label>
+                <input type="number" step="0.1" name="weight_kg" min="30" max="250" value="${fp.weight_kg || 65}"
+                  class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
+              </div>
               <div>
-                <label class="mb-1 block text-xs font-medium text-muted-foreground">Weight (kg)</label>
-                <input type="number" step="0.1" name="weight_kg" min="30" max="250" value="${fp.weight_kg || 65}"
+                <label class="mb-1 block text-xs font-medium text-muted-foreground">Date of Birth</label>
+                <input type="date" name="date_of_birth" value="${(fp.date_of_birth || '').slice(0, 10)}"
                   class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" />
               </div>
             </div>
@@ -218,7 +230,8 @@
             phone: fd.get('phone'),
             goal: fd.get('goal'),
             height_cm: Number(fd.get('height_cm')),
-            weight_kg: Number(fd.get('weight_kg'))
+            weight_kg: Number(fd.get('weight_kg')),
+            date_of_birth: fd.get('date_of_birth') || undefined
           });
           closeModal();
           await this.loadPortalData();
@@ -308,7 +321,7 @@
       // 2. Update 7-Day Attendance Streak Circles (matches original pastel green + blue today)
       this.renderStreakCircles(data.attendance_logs || []);
 
-      // 3. Update Events from MongoDB (updates leaf text nodes only — keeps exact font styles)
+      // 3. Update Events from the database (updates leaf text nodes only — keeps exact font styles)
       const events = Array.isArray(data.events) ? data.events : [];
       if (events.length > 0) {
         const ev1 = events.at(0);
@@ -330,7 +343,7 @@
         }
       }
 
-      // 4. Update Member Offer from MongoDB
+      // 4. Update Member Offer from the database
       const offers = Array.isArray(data.offers) ? data.offers : [];
       if (offers.length > 0) {
         const off = offers.at(0);
@@ -497,7 +510,7 @@
 
       const currentMonth = new Date().toLocaleDateString('en-US', { month: 'long' });
       const totalLogged = logs.length;
-      // Live slides combining real MongoDB achievements & motivational quotes
+      // Live slides combining real database achievements & motivational quotes
       const slides = [
         {
           badge: `${currentMonth} challenge`,
@@ -839,13 +852,16 @@
         });
       }
 
-      // 7. Sign Out -> REST POST /api/auth/logout
+      // 7. Sign Out -> window.PulseFit.signOut() + redirect to sign-in.
+      // (Was the legacy REST POST /api/auth/logout via callRest; the
+      // button is the last element of the profile panel, id
+      // member_sign_out_btn in member_dashboard.html.)
       const signOutBtn = getBtn('Sign Out');
       if (signOutBtn) {
         signOutBtn.addEventListener('click', async () => {
-          await this.callRest('/auth/logout', { method: 'POST' }).catch(() => {});
+          await window.PulseFit.signOut().catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
         });
       }
     }
@@ -990,7 +1006,7 @@
                 class="w-full rounded-lg border border-input bg-muted/50 px-3 py-2 text-sm text-muted-foreground" />
             </div>
 
-            <!-- Issued Pass Code Card (Shown after MongoDB insert succeeds) -->
+            <!-- Issued Pass Code Card (Shown after the database insert succeeds) -->
             <div id="pf-guest-result" class="hidden rounded-xl border border-emerald-500/40 bg-emerald-500/15 p-4 text-center">
               <div class="text-xs font-medium text-emerald-700 dark:text-emerald-300">Complimentary Day Pass Issued</div>
               <div class="mt-1.5 flex items-center justify-center gap-2">
@@ -1515,13 +1531,21 @@
             throw new Error('QR code missing cryptic key (qr_token).');
           }
 
-          await this.callRest('/attendance/member-checkin', {
+          // H12: {qr_token} ONLY, authenticated — the server
+          // resolves the member from the session JWT.
+          const checkin = await this.callRest('/attendance/member-checkin', {
             method: 'POST',
             body: JSON.stringify({ qr_token: qrObj.qr_token })
           });
 
           if (stream) stream.getTracks().forEach((track) => track.stop());
           statusEl.classList.add('hidden');
+          const bannerText = document.getElementById('pf-qr-banner-text');
+          if (bannerText) {
+            bannerText.textContent = checkin && checkin.already_checked_in
+              ? 'Already checked in today'
+              : 'Attendance marked';
+          }
           banner.classList.remove('hidden');
           banner.classList.add('flex');
 

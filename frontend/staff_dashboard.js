@@ -57,19 +57,18 @@
   };
 
   class PulseFitPortalClient {
-    constructor(apiBaseUrl = window.PULSEFIT_API_URL || 'http://localhost:3000/api') {
-      this.apiBaseUrl = apiBaseUrl;
+    constructor() {
+      // API access is via window.PulseFit (supabase-client.js).
       this.currentUser = null;
     }
 
-    async enforceAuth({ requiredUserType = null, redirectUrl = '/index.html' } = {}) {
+    async enforceAuth({ requiredUserType = null, redirectUrl = './index.html' } = {}) {
       try {
-        const res = await fetch(this.apiBaseUrl + '/auth/me', { credentials: 'include' });
-        if (!res.ok) {
+        const user = await window.PulseFit.currentUser();
+        if (!user) {
           window.location.replace(redirectUrl);
           return null;
         }
-        const { user } = await res.json();
         if (requiredUserType && user.userType !== requiredUserType) {
           window.location.replace(redirectUrl);
           return null;
@@ -82,43 +81,30 @@
       }
     }
 
+    // Was POST /api/query - now a PostgREST RPC call via the shared helper.
     async apiQuery(queryCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ queryCode, params })
-      });
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Query failed: ' + queryCode);
-      }
-      return payload.data;
+      return window.PulseFit.query(queryCode, params);
     }
 
+    // Was POST /api/command - now the `command` Edge Function via the
+    // shared helper.
     async apiCommand(commandCode, params = {}) {
-      const res = await fetch(this.apiBaseUrl + '/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ commandCode, params })
-      });
-      const payload = await res.json();
-      if (!res.ok || !payload.success) {
-        throw new Error(payload.error || 'Command failed: ' + commandCode);
-      }
-      return payload.data;
+      return window.PulseFit.command(commandCode, params);
     }
 
+    // REST Helper - routes the old backend paths to their Supabase
+    // equivalents via the shared helper (see supabase-client.js).
+    // '/kiosk/checkin' here is the STAFF-authenticated scan (the staff
+    // member is signed in), unlike the anonymous kiosk page.
     async callRest(path, options = {}) {
-      const res = await fetch(this.apiBaseUrl + path, {
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-        ...options
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'REST failed: ' + path);
-      return data;
+      if (path === '/kiosk/live') {
+        return window.PulseFit.kioskLive();
+      }
+      if (path === '/kiosk/checkin') {
+        const body = options.body ? JSON.parse(options.body) : {};
+        return window.PulseFit.qrCheckin(body);
+      }
+      throw new Error('Unknown REST path: ' + path);
     }
 
     escapeHtml(str) {
@@ -197,6 +183,26 @@
     async init() {
       const user = await this.enforceAuth({ requiredUserType: 'staff' });
       if (!user) return;
+
+      // H7: a temporary password must be changed before any dashboard
+      // use — send the user back to the change-password screen.
+      // N1: the profiles read itself can fail with 403
+      // password_change_required when the flag was set after this
+      // session started — same redirect, not a blank dashboard.
+      try {
+        if (await window.PulseFit.mustChangePassword()) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+      } catch (err) {
+        if (window.PulseFit.isPasswordChangeRequired(err)) {
+          window.location.replace('./index.html?change_password=1');
+          return;
+        }
+        // Any other profiles-read failure: proceed (old behaviour —
+        // 'unknown' means 'no forced change'); the login flow itself
+        // still enforces the flag.
+      }
 
       await this.loadStaffData();
       this.bindActions();
@@ -325,9 +331,20 @@
 
         if (lower === 'end shift') {
           e.preventDefault();
-          await fetch(this.apiBaseUrl + '/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+          await window.PulseFit.signOut().catch(() => {});
           sessionStorage.removeItem('pulsefit_user');
-          window.location.replace('/index.html');
+          window.location.replace('./index.html');
+          return;
+        }
+
+        // Sign out button at the end of the notices panel (last
+        // panel; id staff-sign-out-btn in staff_dashboard.html). Same
+        // behaviour as End shift: PulseFit.signOut() + redirect.
+        if (lower === 'sign out') {
+          e.preventDefault();
+          await window.PulseFit.signOut().catch(() => {});
+          sessionStorage.removeItem('pulsefit_user');
+          window.location.replace('./index.html');
           return;
         }
 
@@ -465,13 +482,33 @@
         const fd = new FormData(e.target);
 
         try {
+          // H12: qr-checkin requires the currently displayed QR token.
+          // The staff page fetches it the same way the kiosk does
+          // (anonymous qr-payload for this branch); without a token
+          // there is no check-in to attempt.
+          let qrToken = null;
+          if (branchId) {
+            const qr = await window.PulseFit.qrPayload(branchId).catch(() => null);
+            if (qr) {
+              try {
+                const parsed = typeof qr.qr_json === 'string' ? JSON.parse(qr.qr_json) : qr.qr_json;
+                qrToken = (parsed && parsed.qr_token) || qr.qr_token || null;
+              } catch (e) {
+                qrToken = qr.qr_token || null;
+              }
+            }
+          }
+          if (!qrToken) throw new Error('QR not ready — please wait');
+          // H12: {qr_token, member_code} or {qr_token, phone} — the
+          // fields qr-checkin actually reads. Never member_id (only a
+          // UUID is accepted there) and never branch_id/activity_type.
+          const rawId = String(fd.get('member_id') || '').trim();
+          const checkinBody = { qr_token: qrToken };
+          if (/^\d{10}$/.test(rawId)) checkinBody.phone = rawId;
+          else checkinBody.member_code = rawId.toUpperCase().startsWith('MEM-') ? rawId.toUpperCase() : 'MEM-' + rawId;
           const data = await this.callRest('/kiosk/checkin', {
             method: 'POST',
-            body: JSON.stringify({
-              member_id: fd.get('member_id'),
-              branch_id: branchId,
-              activity_type: fd.get('activity_type')
-            })
+            body: JSON.stringify(checkinBody)
           });
           okBox.textContent = data.already_checked_in
             ? `${data.member_name} (${data.member_code}) already checked in today.`

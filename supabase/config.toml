@@ -1,0 +1,120 @@
+# PulseFit — Supabase project config (LOCAL DEVELOPMENT ONLY)
+#
+# This file configures the Supabase CLI (`supabase start` / `supabase db push`)
+# for local development. It contains NO real project reference, URL, or key.
+#
+#   project_id = "pulsefit-local"   <-- placeholder on purpose.
+#
+# AFTER the user creates the real Supabase project (dashboard or
+# `supabase link --project-ref <real-ref>`), replace the placeholder
+# project_id with the real project ref and fill in the real function URL
+# and service_role key in supabase/migrations/004_cron.sql. Nothing in
+# this file, or anywhere in supabase/, talks to a hosted project until
+# the user links one.
+#
+# Docs: https://supabase.com/docs/guides/cli/config
+
+project_id = "pulsefit-local"
+
+[api]
+enabled = true
+# Local API (Kong) gateway. The local Supabase URL is http://127.0.0.1:54321
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+# Local Postgres. Shadow DB (used for `supabase db diff`) on 54320.
+shadow_port = 54320
+# Major version pinned to what Supabase hosts (15 at time of writing).
+major_version = 15
+
+[db.pooler]
+enabled = false
+port = 6543
+pool_mode = "transaction"
+default_pool_size = 20
+max_client_conn = 100
+
+[auth]
+enabled = true
+port = 9999
+# Local dev only. The hosted project should use its own site URL.
+# PROD: site_url and additional_redirect_urls MUST be set to the real
+# frontend URL before any prod push — never ship localhost URLs.
+site_url = "http://127.0.0.1:3000"
+additional_redirect_urls = ["http://127.0.0.1:5173"]
+jwt_expiry = 3600
+# L10: no open self-registration, and email confirmation is required —
+# even locally, so a pushed config can never open the front door.
+enable_signup = false
+enable_confirmations = true
+# Password login is used by the seed Edge Function; keep enabled locally.
+enable_anonymous_signins = false
+
+[auth.email]
+enable_confirmations = true
+double_confirm_changes = true
+secure_password_change = true
+
+# NOTE: no [auth.external.*] providers are configured. The app uses
+# email/password auth only (owner / staff / kiosk / member profiles).
+
+[storage]
+enabled = true
+port = 5000
+file_size_limit = "50MiB"
+
+[functions]
+enabled = true
+port = 54325
+
+# L15: per-function JWT verification. Supabase's default is verify_jwt =
+# true, which would reject the anonymous flows at the gateway before any
+# code runs — so the anonymous functions opt out. Every other function
+# keeps the default (JWT verification ON).
+#
+# NOTE (patch, 2026-12-01): the audit listed only three anonymous
+# functions, but four more are anonymous too — verified in
+# frontend/supabase-client.js authHeaders(): anonymous calls carry the
+# apikey header only, NO Authorization header, so the gateway would 401
+# them before any code runs. That includes the login function itself (the
+# caller has no session yet by definition) and the nightly job (pg_cron
+# sends only x-nightly-secret). Each of these seven enforces its own
+# auth (seed token / nightly secret / QR token / login rate limit), so
+# the gateway check adds nothing for them.
+[functions.qr-checkin]
+verify_jwt = false
+
+[functions.invoice-view]
+verify_jwt = false
+
+[functions.command]
+verify_jwt = false
+
+[functions.login]
+verify_jwt = false
+
+[functions.seed]
+verify_jwt = false
+
+[functions.nightly-job]
+verify_jwt = false
+
+[functions.qr-payload]
+verify_jwt = false
+
+[realtime]
+enabled = false
+port = 4000
+
+[studio]
+enabled = true
+port = 54323
+
+# Inbucket (local mail catcher) — lets password flows be tested locally.
+[inbucket]
+enabled = true
+port = 54324
