@@ -106,13 +106,17 @@ CREATE INDEX IF NOT EXISTS idx_usage_checkin_at ON gym_usage_logs (checkin_at);
 -- M5 (audit fix): same-day duplicate check-in guard. The check-in flow
 -- inserts one row per member per calendar day; a second insert for the
 -- same member/day now fails with unique-violation 23505, which the
--- check-in Edge Function maps to `already_checked_in`. NOTE: the date
--- is taken in the DATABASE timezone (UTC on hosted Supabase), not IST —
--- a check-in just after IST midnight can land on the previous UTC date.
--- If that ever matters, switch to ((checkin_at AT TIME ZONE
--- 'Asia/Kolkata')::date) here and in the guard query.
+-- check-in Edge Function maps to `already_checked_in`. The day is the
+-- IST calendar day: (checkin_at::date) cannot be used here — the
+-- timestamptz-to-date cast depends on the session timezone, so Postgres
+-- marks it STABLE and rejects it in an index expression (42P17, hit on
+-- the first live deploy 2026-12-01). AT TIME ZONE with a literal zone
+-- is IMMUTABLE, so the index uses ((checkin_at AT TIME ZONE
+-- 'Asia/Kolkata')::date). The Edge Function fast-path guard still uses
+-- its own start-of-day check; the index is authoritative and fail-safe
+-- (any disagreement resolves to already_checked_in, never a duplicate).
 CREATE UNIQUE INDEX IF NOT EXISTS gym_usage_logs_member_day_uidx
-  ON gym_usage_logs (member_id, (checkin_at::date));
+  ON gym_usage_logs (member_id, ((checkin_at AT TIME ZONE 'Asia/Kolkata')::date));
 
 CREATE TABLE IF NOT EXISTS member_activity_logs (
   _id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
