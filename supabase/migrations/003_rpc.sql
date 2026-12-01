@@ -157,7 +157,7 @@ BEGIN
   -- (GoTrue reuses the session row), so refreshed app tokens keep
   -- working. A missing/malformed claim fails closed (NULL::uuid is
   -- NULL, so the EXISTS is false). q_kiosk_live is anonymous and
-  // never calls this function — unaffected.
+  -- never calls this function — unaffected.
   IF NOT EXISTS (
     SELECT 1 FROM public.app_sessions
     WHERE session_id = (auth.jwt()->>'session_id')::uuid
