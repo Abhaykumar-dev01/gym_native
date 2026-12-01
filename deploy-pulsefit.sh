@@ -258,10 +258,14 @@ done
 # --- Phase 1: project reachable ---------------------------------------------
 echo ""
 echo "== Phase 1: checking the project =="
-code=$(curl -sS -o /dev/null -w "%{http_code}" "$SUPABASE_URL/auth/v1/health")
+code=$(curl -sS -o /dev/null -w "%{http_code}" -H "apikey: $SUPABASE_ANON_KEY" "$SUPABASE_URL/auth/v1/health")
 if [ "$code" != "200" ]; then
   echo "ERROR: the project did not answer at $SUPABASE_URL (HTTP $code)."
-  echo "Check SUPABASE_PROJECT_REF / SUPABASE_URL in .env, and that the project exists."
+  if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+    echo "The anon key was rejected. Check SUPABASE_ANON_KEY in .env — it must be this project's Publishable key (Supabase Dashboard -> Settings -> API)."
+  else
+    echo "Check SUPABASE_PROJECT_REF / SUPABASE_URL in .env, and that the project exists."
+  fi
   exit 1
 fi
 echo "  OK: project is reachable"
