@@ -75,6 +75,8 @@
 #   - Values the script generates (ENCRYPTION_KEY, SEED_TOKEN,
 #     NIGHTLY_JOB_SECRET, and any blank seed passwords) are written back
 #     into .env, so a re-run reuses them instead of generating new ones.
+#   - --clean clears .deploy-state/ and the CLI link marker and runs a fresh
+#     deploy (for residues from failed attempts). .env is never touched.
 #   - .env is added to .gitignore automatically. Never commit it.
 # ============================================================================
 set -euo pipefail
@@ -84,17 +86,39 @@ set -euo pipefail
 # confirmation prompt and never asks for .env values — everything must
 # already be set (in .env or the environment). See the header.
 NONINTERACTIVE=false
+CLEAN=false
 for arg in "$@"; do
   case "$arg" in
     --yes|-y) NONINTERACTIVE=true ;;
+    --clean) CLEAN=true ;;
     --help|-h)
-      echo "Usage: bash deploy-pulsefit.sh [--yes]"
+      echo "Usage: bash deploy-pulsefit.sh [--yes] [--clean]"
       echo "  --yes   non-interactive mode (CI): no prompts, no questions;"
       echo "          all values must already be set in .env or the environment."
+      echo "  --clean clear local deploy residues (.deploy-state/, the CLI link"
+      echo "          marker) and run a fresh deploy. .env (keys and generated"
+      echo "          secrets) is never touched."
       exit 0 ;;
-    *) echo "ERROR: unknown argument: $arg (only --yes is supported)"; exit 1 ;;
+    *) echo "ERROR: unknown argument: $arg (only --yes and --clean are supported)"; exit 1 ;;
   esac
 done
+
+# --clean: clear local residues from failed attempts, then run a fresh deploy.
+# Only local deploy state is removed. .env (keys + generated secrets) is never
+# touched, and the remote project is never touched (migrations and functions
+# re-apply idempotently by the deploy itself).
+if [ "$CLEAN" = true ]; then
+  echo "Cleaning local residues from failed attempts..."
+  if [ -d .deploy-state ]; then
+    rm -rf .deploy-state
+    echo "  removed .deploy-state/ (step markers — every step will run again)"
+  fi
+  if [ -f supabase/.temp/project-ref ]; then
+    rm -f supabase/.temp/project-ref
+    echo "  removed supabase/.temp/project-ref (CLI link marker — will re-link)"
+  fi
+  echo "  kept .env (keys and generated secrets are preserved)"
+fi
 
 REPO="Abhaykumar-dev01/gym_native"
 BRANCH="main"
@@ -329,7 +353,7 @@ fi
 # automatically after DDL, so if this step fails it is only a warning.)
 if ! step_done "pgrst-reload"; then
   echo "  reloading the PostgREST schema cache..."
-  npx --yes supabase db execute --remote --sql "NOTIFY pgrst, 'reload schema';" \
+  npx --yes supabase db query --remote "NOTIFY pgrst, 'reload schema';" \
     || echo "  NOTE: the reload command did not run — the platform reloads the cache after DDL anyway."
   mark_done "pgrst-reload"
 fi
@@ -348,7 +372,11 @@ if [ ! -d "supabase/functions" ] || [ -z "$(ls -A supabase/functions 2>/dev/null
   echo "  OK: pulled $(ls -d supabase/functions/*/ | wc -l) function folders from GitHub"
 fi
 if ! step_done "functions-deploy"; then
-  npx --yes supabase functions deploy
+  # --import-map: the CLI (v3, no Docker) bundles server-side and does not
+  # auto-apply supabase/functions/deno.json, so the bare imports (bcryptjs,
+  # @supabase/supabase-js) fail to bundle without it. --use-api forces the
+  # server-side bundle explicitly (Docker is not running on this machine).
+  npx --yes supabase functions deploy --import-map supabase/functions/deno.json --use-api
   mark_done "functions-deploy"
 else
   echo "  skip: functions deploy (already done — delete .deploy-state/functions-deploy.done to force it)"
