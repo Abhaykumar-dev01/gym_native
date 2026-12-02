@@ -549,9 +549,13 @@ if [ -f frontend/supabase-config.example.js ]; then
     # The anon key is public by design (RLS is the real protection), and
     # Vercel deploys from GitHub, so this file must be in the repo.
     # The service_role key is NEVER in this file.
+    # Do NOT add [skip ci] to this commit message: Vercel honours it and
+    # would skip deploying the very commit that carries the frontend
+    # config, leaving the site showing "Supabase is not configured yet".
+    # (The GitHub Actions workflow is manual-only, so nothing needs skipping.)
     git add -f frontend/supabase-config.js
     git add supabase/migrations/000_extensions.sql
-    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy) [skip ci]" 2>/dev/null || echo "  (nothing new to commit)"
+    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy)" 2>/dev/null || echo "  (nothing new to commit)"
     git push
     echo "  OK: pushed — Vercel will redeploy the frontend"
   else
