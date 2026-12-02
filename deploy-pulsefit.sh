@@ -336,6 +336,53 @@ for entry in .env .deploy-state/; do
   grep -qxF "$entry" .gitignore 2>/dev/null || echo "$entry" >> .gitignore
 done
 
+# --- Auto-generate keys -----------------------------------------------------
+# The user only fills in the 3 Supabase keys in .env (anon, service_role,
+# DB password). Every other secret is generated here, up front, and saved
+# back to .env — so the user never has to type one, and a wrong value
+# (e.g. a short ENCRYPTION_KEY typed by hand) cannot survive to the seed.
+# Existing values are KEPT (never overwritten), because NIGHTLY_JOB_SECRET
+# is already embedded in the cron job from an earlier run, and the seed
+# passwords must stay the same across re-runs. The one exception is
+# ENCRYPTION_KEY, which must be exactly 32 bytes for AES-256: a
+# wrong-length value is dropped and regenerated.
+echo ""
+echo "== Auto-generating keys and saving them in .env =="
+# ENCRYPTION_KEY must be exactly 32 bytes for AES-256 (see
+# supabase/functions/_shared/crypto.ts: getEncryptionKey throws unless
+# the UTF-8 encoding is exactly 32). A wrong-length value (e.g. copied
+# from an old setup, or with a stray space) makes the seed fail with
+# HTTP 400, and the error only surfaces once the seed reaches the first
+# encryptText call — after the branch/plan are created — so an earlier
+# failure (like the 42501 grants error) can mask it. If the value in
+# .env is not exactly 32 chars, drop it so ensure_generated makes a
+# fresh 32-char hex key (openssl rand -hex 16).
+# ${#var} is the length operator; it cannot take a :- default, so read the
+# value into a plain variable first (empty when unset) and measure that.
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  if [ -n "$_enc_key" ]; then
+    echo "  NOTE: ENCRYPTION_KEY in .env is ${#_enc_key} chars, not 32 — regenerating it."
+  fi
+  ENCRYPTION_KEY=""
+  if [ -f .env ]; then
+    grep -v '^ENCRYPTION_KEY=' .env > "$TMPDIR/.env.tmp" && mv "$TMPDIR/.env.tmp" .env
+  fi
+fi
+ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  echo "ERROR: ENCRYPTION_KEY is ${#_enc_key} bytes after generation, must be exactly 32 (AES-256)."
+  echo "Check that 'openssl rand -hex 16' works in this shell, delete the ENCRYPTION_KEY line from .env, and re-run."
+  exit 1
+fi
+ensure_generated SEED_TOKEN "openssl rand -hex 16"
+ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
+ensure_generated SEED_OWNER_PASSWORD gen_password
+ensure_generated SEED_KIOSK_PASSWORD gen_password
+ensure_generated SEED_STAFF_PASSWORD gen_password
+ensure_generated SEED_MEMBER_PASSWORD gen_password
+
 # --- Phase 1: project reachable ---------------------------------------------
 echo ""
 echo "== Phase 1: checking the project =="
@@ -440,42 +487,11 @@ else
 fi
 
 # --- Phase 4: secrets --------------------------------------------------------
+# All 7 long-lived secrets were generated (when missing) and saved to .env
+# up front, before Phase 1 — see "Auto-generating keys". Phase 4 only
+# pushes those values to the project as Edge Function secrets.
 echo ""
 echo "== Phase 4: setting Edge Function secrets =="
-# ENCRYPTION_KEY must be exactly 32 bytes for AES-256 (see
-# supabase/functions/_shared/crypto.ts: getEncryptionKey throws unless
-# the UTF-8 encoding is exactly 32). A wrong-length value (e.g. copied
-# from an old setup, or with a stray space) makes the seed fail with
-# HTTP 400, and the error only surfaces once the seed reaches the first
-# encryptText call — after the branch/plan are created — so an earlier
-# failure (like the 42501 grants error) can mask it. If the value in
-# .env is not exactly 32 chars, drop it so ensure_generated makes a
-# fresh 32-char hex key (openssl rand -hex 16).
-# ${#var} is the length operator; it cannot take a :- default, so read the
-# value into a plain variable first (empty when unset) and measure that.
-_enc_key="${ENCRYPTION_KEY:-}"
-if [ "${#_enc_key}" -ne 32 ]; then
-  if [ -n "$_enc_key" ]; then
-    echo "  NOTE: ENCRYPTION_KEY in .env is ${#_enc_key} chars, not 32 — regenerating it."
-  fi
-  ENCRYPTION_KEY=""
-  if [ -f .env ]; then
-    grep -v '^ENCRYPTION_KEY=' .env > "$TMPDIR/.env.tmp" && mv "$TMPDIR/.env.tmp" .env
-  fi
-fi
-ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
-_enc_key="${ENCRYPTION_KEY:-}"
-if [ "${#_enc_key}" -ne 32 ]; then
-  echo "ERROR: ENCRYPTION_KEY is ${#_enc_key} bytes after generation, must be exactly 32 (AES-256)."
-  echo "Check that 'openssl rand -hex 16' works in this shell, delete the ENCRYPTION_KEY line from .env, and re-run."
-  exit 1
-fi
-ensure_generated SEED_TOKEN "openssl rand -hex 16"
-ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
-ensure_generated SEED_OWNER_PASSWORD gen_password
-ensure_generated SEED_KIOSK_PASSWORD gen_password
-ensure_generated SEED_STAFF_PASSWORD gen_password
-ensure_generated SEED_MEMBER_PASSWORD gen_password
 
 npx --yes supabase secrets set \
   "SUPABASE_URL=$SUPABASE_URL" \
