@@ -52,9 +52,9 @@
 #   git clone https://github.com/Abhaykumar-dev01/gym_native.git
 #   cd gym_native
 #   bash deploy-pulsefit.sh
-# If .env is missing, the script asks for the 3 values (anon key,
-# service_role key, database password) and creates it — nothing else
-# to set up first. If .env already exists, it is used as-is.
+# If .env is missing, the script creates it from .env.example and opens it
+# in nano so you fill in the values, then proceeds to the phases. If .env
+# already exists, it is used as-is.
 #
 # Non-interactive mode (for CI, e.g. GitHub Actions):
 #   bash deploy-pulsefit.sh --yes
@@ -209,35 +209,37 @@ if git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 echo "Working in: $(pwd)"
 
-# No .env yet? In interactive mode, create it by asking for the 3 values
-# from the dashboard. In --yes mode, use the environment (CI secrets) instead.
+# No .env yet? In interactive mode, create it from .env.example and open it
+# in nano so the user fills in every value, then proceed to the phases.
+# In --yes mode, use the environment (CI secrets) instead.
 if [ ! -f .env ]; then
   if [ "$NONINTERACTIVE" = true ]; then
     echo "No .env file — using values from the environment (CI secrets)."
   else
-  echo "No .env file found — let's create it. You'll paste 3 values from the Supabase dashboard"
-  echo "(Dashboard -> Project Settings -> API for the keys; the database password is the one"
-  echo "you set when creating the project)."
-  read -r -p "Project ref [smfdemimjawohgasedrh]: " _ref
-  _ref="${_ref:-smfdemimjawohgasedrh}"
-  read -r -p "Supabase anon key (anon public): " _anon
-  read -r -p "Supabase service_role key: " _service
-  read -r -s -p "Database password: " _dbpw; echo ""
-  read -r -p "Vercel URL (optional, Enter to skip): " _frontend
-  if [ -z "$_anon" ] || [ -z "$_service" ] || [ -z "$_dbpw" ]; then
-    echo "ERROR: the anon key, service_role key and database password are all required."
-    echo "Run the script again when you have them."
-    exit 1
-  fi
-  {
-    printf "SUPABASE_PROJECT_REF=%q\n" "$_ref"
-    printf "SUPABASE_URL=%q\n" "https://$_ref.supabase.co"
-    printf "SUPABASE_ANON_KEY=%q\n" "$_anon"
-    printf "SUPABASE_SERVICE_ROLE_KEY=%q\n" "$_service"
-    printf "SUPABASE_DB_PASSWORD=%q\n" "$_dbpw"
-    printf "FRONTEND_URL=%q\n" "$_frontend"
-  } > .env
-  echo "  OK: .env created (it is git-ignored — never commit it)"
+    if [ -f .env.example ]; then
+      cp .env.example .env
+    else
+      printf '%s\n' \
+        "SUPABASE_PROJECT_REF=smfdemimjawohgasedrh" \
+        "SUPABASE_URL=https://smfdemimjawohgasedrh.supabase.co" \
+        "SUPABASE_ANON_KEY=" \
+        "SUPABASE_SERVICE_ROLE_KEY=" \
+        "SUPABASE_DB_PASSWORD=" \
+        "FRONTEND_URL=" > .env
+    fi
+    echo "No .env file — created one from .env.example."
+    echo "Opening it in nano. Fill in SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY"
+    echo "and SUPABASE_DB_PASSWORD (the rest can stay blank), then save with"
+    echo "Ctrl+O, Enter, and exit with Ctrl+X. The deploy starts right after."
+    if command -v nano >/dev/null 2>&1; then
+      nano .env
+    else
+      echo "ERROR: nano is not installed, so I cannot open .env for you."
+      echo "Fill in .env by hand (see .env.example for where each value comes from),"
+      echo "then run the script again."
+      exit 1
+    fi
+    echo "  OK: .env saved (it is git-ignored — never commit it)"
   fi
 fi
 if [ -f .env ]; then
@@ -251,7 +253,7 @@ PROJECT_REF="${SUPABASE_PROJECT_REF:-smfdemimjawohgasedrh}"
 SUPABASE_URL="${SUPABASE_URL:-https://$PROJECT_REF.supabase.co}"
 for v in SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY SUPABASE_DB_PASSWORD; do
   if [ -z "${!v:-}" ]; then
-    echo "ERROR: $v is empty in .env. Fill it in (see .env.example for where it comes from)."
+    echo "ERROR: $v is empty in .env. Fill it in with: nano .env   (then run the script again)."
     exit 1
   fi
 done
