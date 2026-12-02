@@ -27,8 +27,9 @@
 #
 # How the migrations get the right order (db push alone can't do it):
 #   `db push` applies every migration file in the folder, in filename
-#   order — but this project needs 001, 005, 002, 006, 003, 007 (003
-#   needs the sequence created in 005) and 004 last. So the script runs
+#   order — but this project needs 001, 005, 002, 006, 003, 007, 008 (003
+#   needs the sequence created in 005; 008 grants service_role on tables
+#   that only exist after 001-007) and 004 last. So the script runs
 #   db push in stages, temporarily moving the not-yet-wanted files out
 #   of supabase/migrations/ and moving them back after each push. The
 #   files themselves are never renamed, so the migration history table
@@ -342,7 +343,7 @@ fi
 
 # --- Phase 2: migrations, in the correct order ------------------------------
 echo ""
-echo "== Phase 2: running migrations in order (001, 005, 002, 006, 003, 007) =="
+echo "== Phase 2: running migrations in order (001, 005, 002, 006, 003, 007, 008) =="
 
 # Extensions first, as a real migration file (version 000 sorts before 001).
 if [ ! -f supabase/migrations/000_extensions.sql ]; then
@@ -358,7 +359,7 @@ fi
 
 # Stage A: 000, 001, 005
 if ! step_done "migration-stage-a"; then
-  hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql
+  hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql 008_service_role_grants.sql
   db_push_stage "000 extensions, 001 schema, 005 login attempts"
   restore_all
   mark_done "migration-stage-a"
@@ -368,7 +369,7 @@ fi
 
 # Stage B: 002, 006
 if ! step_done "migration-stage-b"; then
-  hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql
+  hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql 008_service_role_grants.sql
   db_push_stage "002 RLS, 006 OTP expiry"
   restore_all
   mark_done "migration-stage-b"
