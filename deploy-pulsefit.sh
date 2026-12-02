@@ -516,20 +516,27 @@ echo "  OK: secrets set"
 # --- Phase 5: cron job (004, last) -------------------------------------------
 echo ""
 echo "== Phase 5: creating the nightly cron job (004) =="
-if ! step_done "migration-004"; then
-  cp supabase/migrations/004_cron.sql "$TMPDIR/004_backup.sql"
-  sed -e "s|<PROJECT_REF>|$PROJECT_REF|g" \
-      -e "s|<NIGHTLY_JOB_SECRET>|$NIGHTLY_JOB_SECRET|g" \
-      supabase/migrations/004_cron.sql > "$TMPDIR/004_filled.sql"
-  mv "$TMPDIR/004_filled.sql" supabase/migrations/004_cron.sql
-  db_push "004 cron job"
-  # Restore the placeholder version right away (the cleanup trap does it too).
-  cp "$TMPDIR/004_backup.sql" supabase/migrations/004_cron.sql
-  rm -f "$TMPDIR/004_backup.sql"
-  mark_done "migration-004"
-else
-  echo "  skip: 004_cron (already done)"
-fi
+# 004 embeds NIGHTLY_JOB_SECRET in the scheduled job, and the nightly-job
+# function only accepts that exact secret. A fresh clone generates a NEW
+# secret, so the cron job must be re-applied with the CURRENT secret on
+# every run — a plain db push is a no-op once 004 is applied, and the old
+# job would keep the old secret and fail auth every night. 004 is
+# idempotent (it unschedules the old job first), so mark it reverted and
+# push it again. If 004 was never applied, the repair fails harmlessly
+# and the push applies it for the first time. (A real repair failure —
+# wrong password, no network — is caught by the push below, which needs
+# the same password and connection.)
+cp supabase/migrations/004_cron.sql "$TMPDIR/004_backup.sql"
+sed -e "s|<PROJECT_REF>|$PROJECT_REF|g" \
+    -e "s|<NIGHTLY_JOB_SECRET>|$NIGHTLY_JOB_SECRET|g" \
+    supabase/migrations/004_cron.sql > "$TMPDIR/004_filled.sql"
+mv "$TMPDIR/004_filled.sql" supabase/migrations/004_cron.sql
+npx --yes supabase migration repair --status reverted 004 --remote --password "$SUPABASE_DB_PASSWORD" || true
+db_push "004 cron job"
+# Restore the placeholder version right away (the cleanup trap does it too).
+cp "$TMPDIR/004_backup.sql" supabase/migrations/004_cron.sql
+rm -f "$TMPDIR/004_backup.sql"
+mark_done "migration-004"
 
 # --- Phase 6: frontend config + push ----------------------------------------
 echo ""
