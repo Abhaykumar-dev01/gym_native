@@ -406,7 +406,7 @@ async function seedInitialData(db: Db) {
   // H7: seed passwords are temporary — force a change on first login.
   await setMustChangePassword(db, mayaAuth.id, true);
 
-  // 6. Seed Sample Attendance Logs (79 rows)
+  // 6. Seed Sample Attendance Logs (77 rows)
   const { count: existingLogs, error: logsErr } = await db
     .from("gym_usage_logs")
     .select("*", { count: "exact", head: true })
@@ -429,7 +429,11 @@ async function seedInitialData(db: Db) {
         logged_by_provider_id: String(staff._id),
       });
     }
-    const monthlyVisitCounts = [14, 11, 16, 12, 9, 13];
+    // Even days 2..28 give at most 14 distinct days per month; a count
+    // above 14 repeats day 28 (Math.min caps it) and violates
+    // gym_usage_logs_member_day_uidx (one check-in per member per day),
+    // failing the whole insert. Keep every count <= 14.
+    const monthlyVisitCounts = [14, 11, 14, 12, 9, 13];
     monthlyVisitCounts.forEach((visitCount, index) => {
       const monthsBack = index + 1;
       for (let i = 0; i < visitCount; i++) {
