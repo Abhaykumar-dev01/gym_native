@@ -185,8 +185,43 @@ ensure_generated() {
 db_push() {
   local label="$1"
   echo "  pushing: $label"
-  npx --yes supabase db push --remote --include-all --skip-vault --password "$SUPABASE_DB_PASSWORD"
-  echo "  OK: $label"
+  local rc=0
+  npx --yes supabase db push --remote --include-all --skip-vault --password "$SUPABASE_DB_PASSWORD" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "  OK: $label"
+  fi
+  return "$rc"
+}
+
+# Push one migration stage. If the push fails because the remote already has
+# the later migrations (a re-run after a successful Phase 2, e.g. after
+# --clean), restore all files and run a full push instead -- it applies
+# nothing, because everything is already applied -- and mark every stage
+# done. 004_cron.sql is held back for that full push: it carries
+# <PROJECT_REF>/<NIGHTLY_JOB_SECRET> placeholders and is only filled in
+# and applied by Phase 5.
+db_push_stage() {
+  local label="$1"
+  local out rc=0
+  out=$(db_push "$label" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "$out"
+    return 0
+  fi
+  if echo "$out" | grep -q "Remote migration versions not found in local migrations directory"; then
+    echo "  NOTE: the remote already has the later migrations (re-run after a successful Phase 2)."
+    echo "  Restoring all files and re-checking with a full push."
+    restore_all
+    hold_back 004_cron.sql
+    db_push "all migrations (already applied, nothing to do)"
+    restore_all
+    mark_done "migration-stage-a"
+    mark_done "migration-stage-b"
+    mark_done "migration-stage-c"
+    return 0
+  fi
+  echo "$out"
+  return "$rc"
 }
 
 # Move files out of the migrations folder into the hold dir.
@@ -324,7 +359,7 @@ fi
 # Stage A: 000, 001, 005
 if ! step_done "migration-stage-a"; then
   hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql
-  db_push "000 extensions, 001 schema, 005 login attempts"
+  db_push_stage "000 extensions, 001 schema, 005 login attempts"
   restore_all
   mark_done "migration-stage-a"
 else
@@ -334,7 +369,7 @@ fi
 # Stage B: 002, 006
 if ! step_done "migration-stage-b"; then
   hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql
-  db_push "002 RLS, 006 OTP expiry"
+  db_push_stage "002 RLS, 006 OTP expiry"
   restore_all
   mark_done "migration-stage-b"
 else
@@ -344,7 +379,7 @@ fi
 # Stage C: 003, 007
 if ! step_done "migration-stage-c"; then
   hold_back 004_cron.sql
-  db_push "003 RPCs, 007 app sessions"
+  db_push_stage "003 RPCs, 007 app sessions"
   restore_all
   mark_done "migration-stage-c"
 else
