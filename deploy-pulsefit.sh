@@ -197,10 +197,12 @@ db_push() {
 # Push one migration stage. If the push fails because the remote already has
 # the later migrations (a re-run after a successful Phase 2, e.g. after
 # --clean), restore all files and run a full push instead -- it applies
-# nothing, because everything is already applied -- and mark every stage
-# done. 004_cron.sql is held back for that full push: it carries
+# only what is still pending (e.g. 008) -- and mark every stage done.
+# 004_cron.sql is held back for that full push (it carries
 # <PROJECT_REF>/<NIGHTLY_JOB_SECRET> placeholders and is only filled in
-# and applied by Phase 5.
+# and applied by Phase 5) — unless the remote already has 004 applied
+# (a re-run after Phase 5 ran), in which case the push fails naming 004
+# and 004 is restored and the push retried.
 db_push_stage() {
   local label="$1"
   local out rc=0
@@ -213,8 +215,25 @@ db_push_stage() {
     echo "  NOTE: the remote already has the later migrations (re-run after a successful Phase 2)."
     echo "  Restoring all files and re-checking with a full push."
     restore_all
+    # 004_cron.sql carries <PROJECT_REF>/<NIGHTLY_JOB_SECRET> placeholders
+    # and belongs to Phase 5, so hold it back for the full push — UNLESS
+    # the remote already has 004 applied (a re-run after Phase 5 ran),
+    # in which case holding it back triggers the same error for 004.
+    # So: try with 004 held back; if the push fails naming 004, restore
+    # 004 (it is already applied, so the push skips it) and retry.
     hold_back 004_cron.sql
-    db_push "all migrations (already applied, nothing to do)"
+    local full_out full_rc=0
+    full_out=$(db_push "all migrations (already applied, nothing to do)" 2>&1) || full_rc=$?
+    if [ "$full_rc" -ne 0 ] && echo "$full_out" | grep -q "Remote migration versions not found in local migrations directory" && echo "$full_out" | grep -qw "004"; then
+      echo "  NOTE: the remote already has 004 applied too — restoring it and retrying."
+      restore_all
+      db_push "all migrations (already applied, nothing to do)"
+    elif [ "$full_rc" -eq 0 ]; then
+      echo "$full_out"
+    else
+      echo "$full_out"
+      return "$full_rc"
+    fi
     restore_all
     mark_done "migration-stage-a"
     mark_done "migration-stage-b"
