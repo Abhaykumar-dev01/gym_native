@@ -55,7 +55,9 @@ async function ensureAuthUser(
     app_metadata: appMeta,
   });
   if (!error && data.user) return { id: data.user.id, created: true };
-  if (error && /already registered|already exists/i.test(error.message)) {
+  // Supabase's real message is "already been registered" (with "been"),
+  // so the pattern must allow it — "already registered" alone never matches.
+  if (error && /already (been )?registered|already exists/i.test(error.message)) {
     const { data: listed, error: listErr } = await admin.auth.admin.listUsers({
       page: 1,
       perPage: 1000,

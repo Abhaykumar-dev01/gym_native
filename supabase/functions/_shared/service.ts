@@ -604,7 +604,9 @@ export async function createMemberAuthUser(
     });
     let authUserId: string | undefined = created?.user?.id;
     if (error) {
-      if (/already registered|already exists/i.test(error.message)) {
+      // Supabase's real message is "already been registered" (with "been"),
+      // so the pattern must allow it — "already registered" alone never matches.
+      if (/already (been )?registered|already exists/i.test(error.message)) {
         const { data: listed } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
         authUserId = listed?.users?.find(
           (u) => (u.email ?? "").toLowerCase() === data.email.toLowerCase(),
