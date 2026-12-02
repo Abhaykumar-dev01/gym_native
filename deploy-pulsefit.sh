@@ -442,7 +442,34 @@ fi
 # --- Phase 4: secrets --------------------------------------------------------
 echo ""
 echo "== Phase 4: setting Edge Function secrets =="
+# ENCRYPTION_KEY must be exactly 32 bytes for AES-256 (see
+# supabase/functions/_shared/crypto.ts: getEncryptionKey throws unless
+# the UTF-8 encoding is exactly 32). A wrong-length value (e.g. copied
+# from an old setup, or with a stray space) makes the seed fail with
+# HTTP 400, and the error only surfaces once the seed reaches the first
+# encryptText call — after the branch/plan are created — so an earlier
+# failure (like the 42501 grants error) can mask it. If the value in
+# .env is not exactly 32 chars, drop it so ensure_generated makes a
+# fresh 32-char hex key (openssl rand -hex 16).
+# ${#var} is the length operator; it cannot take a :- default, so read the
+# value into a plain variable first (empty when unset) and measure that.
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  if [ -n "$_enc_key" ]; then
+    echo "  NOTE: ENCRYPTION_KEY in .env is ${#_enc_key} chars, not 32 — regenerating it."
+  fi
+  ENCRYPTION_KEY=""
+  if [ -f .env ]; then
+    grep -v '^ENCRYPTION_KEY=' .env > "$TMPDIR/.env.tmp" && mv "$TMPDIR/.env.tmp" .env
+  fi
+fi
 ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  echo "ERROR: ENCRYPTION_KEY is ${#_enc_key} bytes after generation, must be exactly 32 (AES-256)."
+  echo "Check that 'openssl rand -hex 16' works in this shell, delete the ENCRYPTION_KEY line from .env, and re-run."
+  exit 1
+fi
 ensure_generated SEED_TOKEN "openssl rand -hex 16"
 ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
 ensure_generated SEED_OWNER_PASSWORD gen_password
