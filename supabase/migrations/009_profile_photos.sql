@@ -52,7 +52,7 @@ ON CONFLICT (id) DO NOTHING;
 -- here either — storage.objects already carries Supabase's default
 -- grants, and a grant without a policy admits nothing under RLS.
 
--- 3. Defensive cleanup: drop the client policies (and helper) from the
+-- 4. Defensive cleanup: drop the client policies (and helper) from the
 -- unapplied 008 draft, in case they were ever applied by hand. They
 -- must not exist in the service-role-only design — a client policy
 -- would let the browser read or upload photos directly, bypassing
