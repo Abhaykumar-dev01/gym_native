@@ -118,29 +118,46 @@ async function seedInitialData(db: Db) {
   }
   const branchId = String(branch._id);
 
-  // 2. Seed Plan (scoped by plan name — never a bare limit(1)).
-  let { data: plan, error: planErr } = await db
-    .from("membership_plans")
-    .select("_id")
-    .eq("name", "Annual Pro")
-    .maybeSingle();
-  if (planErr) throw new ApiError(planErr.message, 500);
-  if (!plan) {
-    const res = await db
+  // 2. Seed Plans (scoped by plan name — never a bare limit(1)).
+  // Annual Pro stays exactly as before: the seeded demo memberships
+  // below reference its plan id. The other six are the default plans
+  // every gym starts with. Each is created only if its name is
+  // missing, so re-running the seed never duplicates or resets one.
+  const SEED_PLANS = [
+    { name: "Annual Pro", duration_type: "annual", price: 15000.0, features: { freeze_days_allowed: 30, multi_branch_access: true, pt_sessions_included: 5 } },
+    { name: "Monthly", duration_type: "monthly", price: 1000.0, features: { freeze_days_allowed: 0, multi_branch_access: false, pt_sessions_included: 0 } },
+    { name: "Quarterly", duration_type: "quarterly", price: 2500.0, features: { freeze_days_allowed: 7, multi_branch_access: false, pt_sessions_included: 0 } },
+    { name: "Half-Yearly", duration_type: "half_yearly", price: 4500.0, features: { freeze_days_allowed: 15, multi_branch_access: false, pt_sessions_included: 0 } },
+    { name: "Annual", duration_type: "annual", price: 8000.0, features: { freeze_days_allowed: 30, multi_branch_access: false, pt_sessions_included: 0 } },
+    { name: "Student Monthly", duration_type: "monthly", price: 700.0, features: { freeze_days_allowed: 0, multi_branch_access: false, pt_sessions_included: 0 } },
+    { name: "Monthly Pro", duration_type: "monthly", price: 2000.0, features: { freeze_days_allowed: 7, multi_branch_access: false, pt_sessions_included: 4 } },
+  ];
+  let planId = "";
+  for (const seedPlan of SEED_PLANS) {
+    const { data: existing, error: planErr } = await db
       .from("membership_plans")
-      .insert({
-        name: "Annual Pro",
-        duration_type: "annual",
-        price: 15000.0,
-        is_active: true,
-        features: { freeze_days_allowed: 30, multi_branch_access: true, pt_sessions_included: 5 },
-      })
       .select("_id")
-      .single();
-    if (res.error) throw new ApiError(res.error.message, 500);
-    plan = res.data;
+      .eq("name", seedPlan.name)
+      .maybeSingle();
+    if (planErr) throw new ApiError(planErr.message, 500);
+    let planRow = existing;
+    if (!planRow) {
+      const res = await db
+        .from("membership_plans")
+        .insert({
+          name: seedPlan.name,
+          duration_type: seedPlan.duration_type,
+          price: seedPlan.price,
+          is_active: true,
+          features: seedPlan.features,
+        })
+        .select("_id")
+        .single();
+      if (res.error) throw new ApiError(res.error.message, 500);
+      planRow = res.data;
+    }
+    if (seedPlan.name === "Annual Pro") planId = String(planRow._id);
   }
-  const planId = String(plan._id);
 
   // H1: ALL seed passwords come from env and fail closed when unset or
   // short — owner, kiosk, staff, and members alike. No password is

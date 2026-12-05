@@ -188,7 +188,13 @@
             e.preventDefault();
             this.selectOwnerTab('view-members');
           });
-          accountBtn.after(viewBtn);
+          // Keep both header buttons in ONE div so they stay together as a unit
+          // (justify-between + wrap used to spread them apart on narrow screens).
+          const btnWrap = document.createElement('div');
+          btnWrap.className = 'flex flex-wrap items-center gap-2';
+          accountBtn.before(btnWrap);
+          btnWrap.appendChild(accountBtn);
+          btnWrap.appendChild(viewBtn);
         }
 
         if (!document.querySelector('[data-owner-panel="view-members"]')) {
@@ -201,8 +207,7 @@
             '<button id="vm-back-btn" type="button" class="min-h-11 rounded-lg border border-border bg-card px-4 text-sm font-semibold">← Back</button>' +
             '<div><p class="text-sm font-medium text-muted-foreground">Member directory</p>' +
             '<h2 class="mt-1 font-heading text-xl font-bold">All members</h2></div></div>' +
-            '<button id="vm-export-btn" type="button" class="min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">' +
-            '<iconify-icon icon="lucide:download" class="mr-2 align-middle"></iconify-icon>Export CSV</button></div>' +
+            '</div>' +
             '<p id="vm-count-note" class="text-sm text-muted-foreground"></p>' +
             '<div id="vm-filters" class="flex flex-wrap gap-2">' +
             '<button type="button" data-vm-filter="all" class="vm-filter-btn min-h-11 rounded-full border border-border bg-secondary px-4 text-sm font-semibold text-secondary-foreground">All</button>' +
@@ -218,10 +223,6 @@
         document.getElementById('vm-back-btn').addEventListener('click', (e) => {
           e.preventDefault();
           this.handleViewMembersBack();
-        });
-        document.getElementById('vm-export-btn').addEventListener('click', (e) => {
-          e.preventDefault();
-          this.exportViewMembersCsv();
         });
         document.querySelectorAll('#vm-filters .vm-filter-btn').forEach((btn) => {
           btn.addEventListener('click', (e) => {
@@ -471,12 +472,6 @@
                     ' ' +
                     `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
 
-                  // Profile photo (migration 009): same pill styling.
-                  // Handled by the delegated .change-photo-btn click
-                  // in bindActions (section 7).
-                  actionHtml +=
-                    ' ' +
-                    `<button type="button" class="change-photo-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Change photo</button>`;
 
                   return (
                     '<tr class="border-t border-border">' +
@@ -924,12 +919,18 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       const container = document.getElementById('owner-plans-list');
       if (!container) return;
 
+      // Add-plan button (canEdit = can_manage_billing, the exact
+      // permission CMD_CREATE_PLAN requires). Same gate as Edit/Deactivate.
+      const addPlanBtnHtml = canEdit
+        ? '<button type="button" class="add-plan-btn min-h-11 rounded-lg border border-dashed border-border px-4 text-sm font-semibold text-primary md:col-span-2">+ Add plan</button>'
+        : '';
+
       if (!plans || plans.length === 0) {
-        container.innerHTML = '<p class="text-sm text-muted-foreground">No membership plans configured.</p>';
+        container.innerHTML = '<p class="text-sm text-muted-foreground">No membership plans configured.</p>' + addPlanBtnHtml;
         return;
       }
 
-      container.innerHTML = plans
+      const cards = plans
         .map((p) => {
           const badge = p.is_active
             ? '<span class="rounded-full bg-accent px-2.5 py-0.5 text-xs font-semibold text-accent-foreground">Active</span>'
@@ -953,6 +954,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           );
         })
         .join('');
+      container.innerHTML = cards + addPlanBtnHtml;
     }
     bindActions() {
       const findButton = (ids, labelMatch) => {
@@ -1079,6 +1081,13 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           return;
         }
 
+        const addPlanBtn = e.target.closest('.add-plan-btn');
+        if (addPlanBtn) {
+          e.preventDefault();
+          this.openAddPlanModal();
+          return;
+        }
+
         const followUpBtn = e.target.closest('.follow-up-btn');
         if (followUpBtn) {
           e.preventDefault();
@@ -1104,17 +1113,6 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           this.openReissueOtpModal(
             reissueOtpBtn.getAttribute('data-member-id'),
             reissueOtpBtn.getAttribute('data-member-name') || 'Member'
-          );
-          return;
-        }
-
-        // Profile photo (migration 009).
-        const changePhotoBtn = e.target.closest('.change-photo-btn');
-        if (changePhotoBtn) {
-          e.preventDefault();
-          this.openChangePhotoModal(
-            changePhotoBtn.getAttribute('data-member-id'),
-            changePhotoBtn.getAttribute('data-member-name') || 'Member'
           );
           return;
         }
@@ -1180,6 +1178,14 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           this.logout('./index.html');
         });
       }
+      // Header Sign out button (next to Export in the header bar) -
+      // same behaviour as the Memberships-panel logout button.
+      const headerSignOutBtn = document.getElementById('owner-sign-out-btn');
+      if (headerSignOutBtn) {
+        headerSignOutBtn.addEventListener('click', () => {
+          this.logout('./index.html');
+        });
+      }
     }
 
     closeModal() {
@@ -1234,7 +1240,8 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Date of Birth<input name="date_of_birth" type="date" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Optional — needed for phone + date-of-birth password reset.</span></label>' +
-        '<label style="font-size:13px;font-weight:600;color:#334155;">Profile Photo (optional)<input name="photo" id="pf-add-member-photo" type="file" accept="image/*" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Shown next to the member in the directory. Resized to 200x200 on this device before upload.</span><img id="pf-add-member-photo-preview" alt="Photo preview" style="display:none;margin-top:8px;width:72px;height:72px;border-radius:50%;object-fit:cover;"/></label>' +
+        '<div><label style="font-size:13px;font-weight:600;color:#334155;">Profile Photo (optional)<input name="photo" id="pf-add-member-photo" type="file" accept="image/*" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Shown next to the member in the directory. Resized to 200x200 on this device before upload.</span><img id="pf-add-member-photo-preview" alt="Photo preview" style="display:none;margin-top:8px;width:72px;height:72px;border-radius:50%;object-fit:cover;"/></label>' +
+        '<div style="display:flex;gap:8px;margin-top:8px;"><button type="button" id="pf-add-member-take-photo" style="padding:10px 14px;background:#0f172a;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;">Take photo</button><input id="pf-add-member-photo-camera" type="file" accept="image/*" capture="environment" style="display:none;"/></div></div>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" placeholder="Leave blank for a generated password" style="' + fieldStyle + '"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
@@ -1245,19 +1252,39 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       this.openModal('Add Member Account', formHtml);
 
       // Profile photo (migration 009): live preview of the chosen file.
+      // The file picker and the camera share one handler and one
+      // last-chosen file, so the submit path is identical for both.
+      // On desktop the camera input falls back to a file picker.
       const photoInput = document.getElementById('pf-add-member-photo');
+      const cameraInput = document.getElementById('pf-add-member-photo-camera');
+      const takePhotoBtn = document.getElementById('pf-add-member-take-photo');
+      let lastPhotoFile = null;
+      const updateAddMemberPhotoPreview = (file) => {
+        lastPhotoFile = file || null;
+        const preview = document.getElementById('pf-add-member-photo-preview');
+        if (!preview) return;
+        if (!file) {
+          preview.style.display = 'none';
+          preview.removeAttribute('src');
+          return;
+        }
+        preview.src = URL.createObjectURL(file);
+        preview.style.display = 'block';
+      };
       if (photoInput) {
         photoInput.addEventListener('change', () => {
-          const file = photoInput.files && photoInput.files[0];
-          const preview = document.getElementById('pf-add-member-photo-preview');
-          if (!preview) return;
-          if (!file) {
-            preview.style.display = 'none';
-            preview.removeAttribute('src');
-            return;
-          }
-          preview.src = URL.createObjectURL(file);
-          preview.style.display = 'block';
+          updateAddMemberPhotoPreview(photoInput.files && photoInput.files[0]);
+        });
+      }
+      if (cameraInput) {
+        cameraInput.addEventListener('change', () => {
+          updateAddMemberPhotoPreview(cameraInput.files && cameraInput.files[0]);
+        });
+      }
+      if (takePhotoBtn && cameraInput) {
+        takePhotoBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          cameraInput.click();
         });
       }
 
@@ -1289,7 +1316,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         // path. A resize failure aborts the submit with the error shown
         // (the member is not created half-registered).
         delete params.photo;
-        const photoFile = photoInput && photoInput.files ? photoInput.files[0] : null;
+        const photoFile = lastPhotoFile;
         if (photoFile) {
           try {
             const blob = await window.PulseFit.resizeMemberPhoto(photoFile);
@@ -1312,7 +1339,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           const photoNote = result && result.photo_error
             ? '<p style="font-size:13px;line-height:1.5;color:#b91c1c;margin:14px 0 0;">The profile photo was not attached (' +
               this.escapeHtml(result.photo_error) +
-              '). Use "Change photo" on the member row to add it.</p>'
+              '). Use "Change photo" in the member profile (View members) to add it.</p>'
             : '';
           // Registration confirmation on WhatsApp: open the prefilled chat in
           // the same submit handler (a user gesture, so it is not blocked).
@@ -1383,6 +1410,55 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
     }
 
 
+
+    openAddPlanModal() {
+      const fieldStyle =
+        'display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;background-color:#ffffff;color:#0f172a;';
+      const formHtml =
+        '<form id="pf-add-plan-form" style="display:grid;gap:12px;">' +
+        '<div id="pf-add-plan-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Plan Name<input name="name" required style="' + fieldStyle + '" placeholder="e.g. Monthly Pro"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Duration<select name="duration_type" required style="' + fieldStyle + '"><option value="monthly">Monthly</option><option value="quarterly">Quarterly</option><option value="half_yearly">Half-Yearly</option><option value="annual">Annual</option></select></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Price (Rs)<input name="price" type="number" step="0.01" min="0" required style="' + fieldStyle + '" placeholder="1000"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">PT Sessions Included<input name="pt_sessions_included" type="number" min="0" value="0" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Freeze Days Allowed<input name="freeze_days_allowed" type="number" min="0" value="0" style="' + fieldStyle + '"/></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;display:flex;align-items:center;gap:8px;"><input name="multi_branch_access" type="checkbox" style="width:16px;height:16px;"/>Multi-branch access</label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;display:flex;align-items:center;gap:8px;"><input name="is_active" type="checkbox" checked style="width:16px;height:16px;"/>Active</label>' +
+        '<button type="submit" id="pf-add-plan-submit" style="margin-top:8px;padding:11px;background:#1d4ed8;color:#ffffff;border:none;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Add Plan</button>' +
+        '</form>';
+
+      this.openModal('Add Membership Plan', formHtml);
+
+      document.getElementById('pf-add-plan-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const btn = document.getElementById('pf-add-plan-submit');
+        const errBox = document.getElementById('pf-add-plan-err');
+        errBox.style.display = 'none';
+        btn.disabled = true;
+        btn.textContent = 'Adding...';
+
+        const fd = new FormData(e.target);
+        try {
+          await window.PulseFit.createPlan({
+            name: fd.get('name'),
+            duration_type: fd.get('duration_type'),
+            price: parseFloat(fd.get('price')),
+            pt_sessions_included: parseInt(fd.get('pt_sessions_included'), 10),
+            freeze_days_allowed: parseInt(fd.get('freeze_days_allowed'), 10),
+            multi_branch_access: fd.get('multi_branch_access') === 'on',
+            is_active: fd.get('is_active') === 'on'
+          });
+          this.closeModal();
+          await this.loadAllMetrics();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Add Plan';
+        }
+      });
+    }
 
     openLatestInvoiceModal() {
       const inv = Array.isArray(this.invoicesData) ? this.invoicesData.at(0) : null;
@@ -1758,6 +1834,20 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           if (img && member.photo_path) {
             window.PulseFit.loadMemberPhoto(img, member._id, member.full_name || 'Member');
           }
+          const pdfBtn = profileEl.querySelector('#vm-download-pdf-btn');
+          if (pdfBtn) {
+            pdfBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              this.downloadMemberPdf(member);
+            });
+          }
+          const vmChangePhotoBtn = profileEl.querySelector('#vm-change-photo-btn');
+          if (vmChangePhotoBtn) {
+            vmChangePhotoBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              this.openChangePhotoModal(member._id, member.full_name || 'Member');
+            });
+          }
           return;
         }
         this.viewMembersOpenId = null;
@@ -1828,7 +1918,11 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
               '<div><dt class="text-xs font-medium text-muted-foreground">' + label + '</dt><dd class="mt-0.5 text-sm font-semibold">' + value + '</dd></div>'
           )
           .join('') +
-        '</dl></div></div>'
+        '</dl>' +
+        '<div class="mt-5 flex flex-wrap gap-2">' +
+        '<button type="button" id="vm-download-pdf-btn" class="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground"><iconify-icon icon="lucide:download" class="mr-2 align-middle"></iconify-icon>Download PDF</button>' +
+        '<button type="button" id="vm-change-photo-btn" class="min-h-11 rounded-lg border border-border bg-card px-4 text-sm font-semibold">Change photo</button>' +
+        '</div></div></div>'
       );
     }
 
@@ -1877,22 +1971,88 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       this.selectOwnerTab('members');
     }
 
-    exportViewMembersCsv() {
-      const rows = [['Member Code', 'Full Name', 'Phone Last 4', 'Plan', 'Membership Status', 'Expiry Date', 'Last Check-in', 'Joined Date']];
-      this.viewMembersFilteredRows().forEach((m) => {
-        const joined = this.viewMembersJoined[m._id] || '';
-        rows.push([
-          m.member_code || '',
-          m.full_name || '',
-          m.phone_last4 || '',
-          m.plan_name || '',
-          m.membership_status || '',
-          m.expiry_date ? new Date(m.expiry_date).toLocaleDateString() : '',
-          m.last_checkin_at ? new Date(m.last_checkin_at).toLocaleDateString() : 'Never',
-          joined ? new Date(joined).toLocaleDateString() : ''
-        ]);
-      });
-      this.downloadCsv(rows, 'pulsefit-members.csv');
+    // Download a PDF of ONLY the selected member (View Members profile).
+    // jsPDF UMD (window.jspdf.jsPDF) is loaded in owner_dashboard.html;
+    // if it failed to load, say so in a modal instead of failing
+    // silently. The photo comes from the in-memory blob cache
+    // (blob -> data URL) when available and is omitted otherwise -
+    // the PDF never blocks on the photo.
+    async downloadMemberPdf(member) {
+      if (!member) return;
+      if (!window.jspdf || !window.jspdf.jsPDF) {
+        this.openModal(
+          'PDF not available',
+          '<p style="font-size:14px;line-height:1.6;color:#334155;">The PDF library did not load. Check your connection and reload the dashboard, then try again.</p>'
+        );
+        return;
+      }
+      const name = member.full_name || 'Member';
+      const code = String(member.member_code || '').replace(/[^A-Za-z0-9_-]/g, '') || 'member';
+      let photoDataUrl = null;
+      try {
+        const blobUrl = await window.PulseFit.memberPhotoBlob(member._id);
+        if (blobUrl) {
+          const res = await fetch(blobUrl);
+          const blob = await res.blob();
+          photoDataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+          });
+        }
+      } catch (e) {
+        photoDataUrl = null;
+      }
+      try {
+        const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4' });
+        const joined = this.viewMembersJoined[member._id] || '';
+        let y = 18;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(16);
+        doc.text('PulseFit - Member Profile', 14, y);
+        y += 8;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(11);
+        doc.text(name, 14, y);
+        y += 7;
+        if (photoDataUrl) {
+          try {
+            doc.addImage(photoDataUrl, 'JPEG', 160, 10, 36, 36);
+          } catch (e) {
+            // A bad image must not block the PDF - continue without it.
+          }
+        }
+        const rows = [
+          ['Member code', member.member_code || '-'],
+          ['Phone (last 4)', member.phone_last4 || '-'],
+          ['Member status', member.status || '-'],
+          ['Plan', member.plan_name || 'Standard Plan'],
+          ['Membership ID', member.membership_id || '-'],
+          ['Membership status', member.membership_status || '-'],
+          ['Expiry date', member.expiry_date ? this.formatShortDate(member.expiry_date) : '-'],
+          ['Joined', joined ? this.formatShortDate(joined) : '-'],
+          ['Last check-in', member.last_checkin_at ? this.formatLastVisit(member.last_checkin_at) : 'Never']
+        ];
+        rows.forEach(([label, value]) => {
+          doc.setFont('helvetica', 'bold');
+          doc.text(label + ':', 14, y);
+          doc.setFont('helvetica', 'normal');
+          doc.text(String(value), 60, y);
+          y += 7;
+        });
+        doc.setFontSize(9);
+        doc.setTextColor(100);
+        doc.text('Generated ' + new Date().toLocaleString('en-IN'), 14, 282);
+        doc.save('PulseFit_' + code + '_profile.pdf');
+      } catch (err) {
+        this.openModal(
+          'PDF not available',
+          '<p style="font-size:14px;line-height:1.6;color:#334155;">The PDF could not be generated (' +
+            this.escapeHtml(err.message || 'unknown error') +
+            '). Please try again.</p>'
+        );
+      }
     }
 
     exportCsv(list, filename) {

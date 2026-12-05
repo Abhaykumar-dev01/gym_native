@@ -847,6 +847,12 @@
     return result;
   }
 
+  // Create a membership plan (CMD_CREATE_PLAN). No local work - the
+  // server validates the name, duration, price and features.
+  async function createPlan(params) {
+    return await command('CMD_CREATE_PLAN', params || {});
+  }
+
   window.PulseFit = {
     isConfigured: isConfigured,
     sb: sb,
@@ -870,6 +876,7 @@
     memberPhotoBlob: memberPhotoBlob,
     loadMemberPhoto: loadMemberPhoto,
     updateMemberPhoto: updateMemberPhoto,
+    createPlan: createPlan,
     signOut: signOut,
     query: query,
     command: command,

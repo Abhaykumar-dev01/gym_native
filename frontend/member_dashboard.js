@@ -884,17 +884,20 @@
       }
 
       // 7. Sign Out -> window.PulseFit.signOut() + redirect to sign-in.
-      // (Was the legacy REST POST /api/auth/logout via callRest; the
-      // button is the last element of the profile panel, id
-      // member_sign_out_btn in member_dashboard.html.)
-      const signOutBtn = getBtn('Sign Out');
-      if (signOutBtn) {
-        signOutBtn.addEventListener('click', async () => {
-          await window.PulseFit.signOut().catch(() => {});
-          sessionStorage.removeItem('pulsefit_user');
-          window.location.replace('./index.html');
+      // (Was the legacy REST POST /api/auth/logout via callRest.)
+      // Bind EVERY button with this text: the header button (id
+      // member-header-sign-out-btn) AND the profile-panel button
+      // (id member_sign_out_btn). getBtn returns only the first
+      // match, which would leave the other one dead.
+      Array.from(document.querySelectorAll('button, a'))
+        .filter((el) => el.textContent.replace(/\s+/g, ' ').trim().toLowerCase() === 'sign out')
+        .forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            await window.PulseFit.signOut().catch(() => {});
+            sessionStorage.removeItem('pulsefit_user');
+            window.location.replace('./index.html');
+          });
         });
-      }
     }
 
         openEventRsvpModal(defaultIndex = 1) {

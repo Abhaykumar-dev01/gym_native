@@ -17,6 +17,7 @@
  *
  * 3. NAVIGATION & BOTTOM ACTION BUTTONS:
  *    - id="kiosk-btn-staff-signin"   -> "Staff sign in"
+ *    - id="kiosk-btn-sign-out"      -> "Sign out" (signs out, then login)
  *    - id="kiosk-tab-checkin"        -> "Check-in"
  *    - id="kiosk-tab-visits"         -> "Today's visits"
  *    - id="kiosk-tab-help"           -> "Member help"
@@ -260,6 +261,15 @@
             break;
           case 'kiosk-btn-staff-signin':
             window.location.assign('./index.html');
+            break;
+          case 'kiosk-btn-sign-out':
+            // Sign out the kiosk session first, then go to login.
+            // (Staff sign-in above only navigates; it leaves the
+            // kiosk session behind, which is the redirect-loop bug.)
+            window.PulseFit.signOut().catch(() => {}).finally(() => {
+              try { sessionStorage.removeItem('pulsefit_user'); } catch (e) {}
+              window.location.replace('./index.html');
+            });
             break;
           case 'kiosk-btn-desk-tools':
             this.openDeskToolsModal();
