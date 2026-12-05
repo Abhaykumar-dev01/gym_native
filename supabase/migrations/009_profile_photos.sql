@@ -41,16 +41,18 @@ INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_typ
 VALUES ('member-photos', 'member-photos', false, 1048576, ARRAY['image/jpeg'])
 ON CONFLICT (id) DO NOTHING;
 
--- 3. RLS on the objects table (enabled by default on Supabase; stated
--- explicitly so a re-run on any project is safe). NO policies are
--- created for this bucket: with RLS on and no matching policy, the
--- authenticated role gets nothing in member-photos. The service-role
--- Edge Functions bypass RLS. Deliberately no GRANT here either —
--- storage.objects already carries Supabase's default grants, and a
--- grant without a policy admits nothing under RLS.
-ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+-- 3. RLS on the objects table: RLS is already enabled on
+-- storage.objects by default in Supabase, so there is nothing to
+-- enable here — and the SQL editor's postgres role cannot ALTER
+-- that table anyway (it is owned by supabase_storage_admin, so
+-- ALTER raises 42501 "must be owner of table objects"). NO policies
+-- are created for this bucket: with RLS on and no matching policy,
+-- the authenticated role gets nothing in member-photos. The
+-- service-role Edge Functions bypass RLS. Deliberately no GRANT
+-- here either — storage.objects already carries Supabase's default
+-- grants, and a grant without a policy admits nothing under RLS.
 
--- 4. Defensive cleanup: drop the client policies (and helper) from the
+-- 3. Defensive cleanup: drop the client policies (and helper) from the
 -- unapplied 008 draft, in case they were ever applied by hand. They
 -- must not exist in the service-role-only design — a client policy
 -- would let the browser read or upload photos directly, bypassing
