@@ -93,6 +93,17 @@
       this.plansData = [];
       this.branchesData = [];
 
+      // View Members screen (data-owner-panel="view-members"): the full
+      // member directory at the 200-row RPC cap, with a client-side
+      // All/Active/Expired filter and an in-view member profile.
+      this.viewMembersRows = null;
+      this.viewMembersJoined = {};
+      this.viewMembersFilter = 'all';
+      this.viewMembersOpenId = null;
+      this.viewMembersCapped = false;
+      this.viewMembersLoading = false;
+      this._vmPhotoObserver = null;
+
       this.setupOwnerUI();
       this.init();
     }
@@ -157,6 +168,75 @@
         }
       }
 
+      // 3b. View Members screen: a dedicated panel (data-owner-panel=
+      // "view-members") toggled by selectOwnerTab like the other four
+      // tabs, plus the "View members" button in the Members panel
+      // header next to "Add member account". The section has no sidebar
+      // button — it opens from the header button (bound directly here,
+      // NOT via data-owner-tab, so selectOwnerTab's nav restyling never
+      // touches it) and returns via its own Back button.
+      const membersPanel = document.querySelector('[data-owner-panel="members"]');
+      if (membersPanel) {
+        const accountBtn = document.getElementById('owner_add_member_account_btn');
+        if (accountBtn) {
+          const viewBtn = document.createElement('button');
+          viewBtn.type = 'button';
+          viewBtn.id = 'owner_view_members_btn';
+          viewBtn.className = 'min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground';
+          viewBtn.innerHTML = '<iconify-icon icon="lucide:users" class="mr-2 align-middle"></iconify-icon>View members';
+          viewBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            this.selectOwnerTab('view-members');
+          });
+          accountBtn.after(viewBtn);
+        }
+
+        if (!document.querySelector('[data-owner-panel="view-members"]')) {
+          const vmSection = document.createElement('section');
+          vmSection.setAttribute('data-owner-panel', 'view-members');
+          vmSection.className = 'owner-panel hidden space-y-6';
+          vmSection.innerHTML =
+            '<div class="flex flex-wrap items-center justify-between gap-4">' +
+            '<div class="flex flex-wrap items-center gap-3">' +
+            '<button id="vm-back-btn" type="button" class="min-h-11 rounded-lg border border-border bg-card px-4 text-sm font-semibold">← Back</button>' +
+            '<div><p class="text-sm font-medium text-muted-foreground">Member directory</p>' +
+            '<h2 class="mt-1 font-heading text-xl font-bold">All members</h2></div></div>' +
+            '<button id="vm-export-btn" type="button" class="min-h-11 rounded-lg bg-secondary px-4 text-sm font-semibold text-secondary-foreground">' +
+            '<iconify-icon icon="lucide:download" class="mr-2 align-middle"></iconify-icon>Export CSV</button></div>' +
+            '<p id="vm-count-note" class="text-sm text-muted-foreground"></p>' +
+            '<div id="vm-filters" class="flex flex-wrap gap-2">' +
+            '<button type="button" data-vm-filter="all" class="vm-filter-btn min-h-11 rounded-full border border-border bg-secondary px-4 text-sm font-semibold text-secondary-foreground">All</button>' +
+            '<button type="button" data-vm-filter="active" class="vm-filter-btn min-h-11 rounded-full border border-border bg-card px-4 text-sm font-semibold text-muted-foreground">Active</button>' +
+            '<button type="button" data-vm-filter="expired" class="vm-filter-btn min-h-11 rounded-full border border-border bg-card px-4 text-sm font-semibold text-muted-foreground">Expired</button></div>' +
+            '<div id="vm-profile" class="hidden rounded-xl border border-border bg-card p-6"></div>' +
+            '<div id="vm-list" class="space-y-3"><p class="text-sm text-muted-foreground">Loading members…</p></div>';
+          membersPanel.parentNode.appendChild(vmSection);
+        }
+
+        // Static controls are bound once; the list/profile contents are
+        // re-rendered by renderViewMembers().
+        document.getElementById('vm-back-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          this.handleViewMembersBack();
+        });
+        document.getElementById('vm-export-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          this.exportViewMembersCsv();
+        });
+        document.querySelectorAll('#vm-filters .vm-filter-btn').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            this.viewMembersFilter = btn.getAttribute('data-vm-filter') || 'all';
+            this.renderViewMembers();
+          });
+        });
+        document.getElementById('vm-list').addEventListener('click', (e) => {
+          const row = e.target.closest('.vm-row');
+          if (!row) return;
+          this.openViewMemberProfile(row.getAttribute('data-member-id'));
+        });
+      }
+
       // 4. Default state: show 'overview' and hide other sections
       this.selectOwnerTab('overview');
 
@@ -197,6 +277,14 @@
           icon.classList.toggle('text-primary', isVisible);
         });
       });
+
+      // View Members is a sub-screen of the Members tab, not a sidebar
+      // tab: opening it (re-)loads the directory at the 200-row RPC
+      // cap through the existing QUERY_RPC_MAP path.
+      if (tab === 'view-members') {
+        this.openViewMembers();
+      }
+
     }
 
     async init() {
@@ -1567,6 +1655,244 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           btn.textContent = 'Save photo';
         }
       });
+    }
+
+    // ------------------------------------------------------------------
+    // View Members (data-owner-panel="view-members")
+    // ------------------------------------------------------------------
+    // Lists every member the caller can see (active AND expired) from
+    // the existing directory RPC, re-fetched at the 200-row cap when
+    // the view opens. Photos are lazy-loaded: only rows actually
+    // visible on screen fetch a photo (IntersectionObserver), and the
+    // in-memory blob cache from supabase-client.js means a row
+    // re-rendered after scrolling back does not fetch again.
+    async openViewMembers() {
+      if (this.viewMembersLoading) return;
+      this.viewMembersLoading = true;
+      try {
+        const [directory, allMembers] = await Promise.all([
+          this.apiQuery('Q_MEMBER_DIRECTORY', { limit: 200 }),
+          this.apiQuery('Q_ALL_MEMBERS', { limit: 200 })
+        ]);
+        const rows = Array.isArray(directory && directory.members) ? directory.members : [];
+        this.viewMembersRows = rows;
+        this.viewMembersCapped = rows.length >= 200;
+        // joined_at is NOT in the directory rows — join it from
+        // q_all_members (existing RPC, same branch scope and
+        // can_view_demographics check; no new RPC).
+        this.viewMembersJoined = {};
+        (Array.isArray(allMembers) ? allMembers : []).forEach((m) => {
+          if (m && m._id) this.viewMembersJoined[m._id] = m.joined_at || '';
+        });
+        this.viewMembersOpenId = null;
+        this.renderViewMembers();
+      } catch (err) {
+        const listEl = document.getElementById('vm-list');
+        if (listEl) {
+          listEl.innerHTML =
+            '<p class="text-sm text-muted-foreground">Could not load members: ' +
+            this.escapeHtml(err.message) + '</p>';
+        }
+      } finally {
+        this.viewMembersLoading = false;
+      }
+    }
+
+    isMemberExpired(m) {
+      const now = new Date();
+      return (
+        (m.membership_status && m.membership_status === 'expired') ||
+        (m.expiry_date && new Date(m.expiry_date) <= now)
+      );
+    }
+
+    viewMembersFilteredRows() {
+      const rows = this.viewMembersRows || [];
+      if (this.viewMembersFilter === 'active') return rows.filter((m) => !this.isMemberExpired(m));
+      if (this.viewMembersFilter === 'expired') return rows.filter((m) => this.isMemberExpired(m));
+      return rows;
+    }
+
+    formatShortDate(dateVal) {
+      if (!dateVal) return '—';
+      const dt = new Date(dateVal);
+      if (isNaN(dt)) return '—';
+      return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+
+    renderViewMembers() {
+      const listEl = document.getElementById('vm-list');
+      const profileEl = document.getElementById('vm-profile');
+      const filtersEl = document.getElementById('vm-filters');
+      const noteEl = document.getElementById('vm-count-note');
+      if (!listEl || !profileEl) return;
+
+      if (filtersEl) {
+        filtersEl.querySelectorAll('.vm-filter-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-vm-filter') === this.viewMembersFilter;
+          btn.className =
+            'vm-filter-btn min-h-11 rounded-full border px-4 text-sm font-semibold ' +
+            (active
+              ? 'border-border bg-secondary text-secondary-foreground'
+              : 'border-border bg-card text-muted-foreground');
+        });
+      }
+
+      const rows = this.viewMembersRows || [];
+      const filtered = this.viewMembersFilteredRows();
+      if (noteEl) {
+        noteEl.textContent =
+          'Showing ' + filtered.length + ' of ' + rows.length + ' members' +
+          (this.viewMembersCapped ? ' — showing the first 200 members.' : '');
+      }
+
+      // A profile is open: show it, hide the list and filters.
+      if (this.viewMembersOpenId) {
+        const member = rows.find((r) => r._id === this.viewMembersOpenId);
+        if (member) {
+          if (filtersEl) filtersEl.style.display = 'none';
+          listEl.style.display = 'none';
+          profileEl.classList.remove('hidden');
+          profileEl.innerHTML = this.viewMemberProfileHtml(member);
+          const img = profileEl.querySelector('.vm-profile-photo img');
+          if (img && member.photo_path) {
+            window.PulseFit.loadMemberPhoto(img, member._id, member.full_name || 'Member');
+          }
+          return;
+        }
+        this.viewMembersOpenId = null;
+      }
+      if (filtersEl) filtersEl.style.display = '';
+      listEl.style.display = '';
+      profileEl.classList.add('hidden');
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<p class="text-sm text-muted-foreground">No members match this filter.</p>';
+        return;
+      }
+      listEl.innerHTML = filtered.map((m) => this.viewMemberRowHtml(m)).join('');
+      this.observeViewMemberPhotos();
+    }
+
+    viewMemberRowHtml(m) {
+      const name = this.escapeHtml(m.full_name || 'Member');
+      const code = this.escapeHtml(m.member_code || '');
+      const plan = this.escapeHtml(m.plan_name || 'Standard Plan');
+      const expired = this.isMemberExpired(m);
+      const badge = expired
+        ? '<span class="rounded-full border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700">Expired</span>'
+        : '<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>';
+      const expiry = m.expiry_date ? this.formatShortDate(m.expiry_date) : '—';
+      const lastVisit = this.formatLastVisit(m.last_checkin_at);
+      const hasPhoto = m.photo_path ? '1' : '';
+      const defaultIcon = window.PulseFit.defaultProfileIcon(m.full_name || 'Member');
+      return (
+        '<button type="button" class="vm-row flex w-full flex-wrap items-center gap-4 rounded-xl border border-border bg-card p-4 text-left hover:bg-secondary/50" data-member-id="' + this.escapeHtml(m._id) + '">' +
+        '<span class="vm-photo inline-flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-sm font-bold"><img class="h-full w-full object-cover" src="' + defaultIcon + '" alt="' + name + '" data-member-id="' + this.escapeHtml(m._id) + '" data-member-name="' + this.escapeHtml(m.full_name || 'Member') + '" data-has-photo="' + hasPhoto + '"></span>' +
+        '<span class="min-w-0 flex-1"><span class="block truncate font-semibold">' + name + '</span><span class="block text-xs text-muted-foreground">' + code + '</span></span>' +
+        '<span class="text-sm">' + plan + '</span>' +
+        badge +
+        '<span class="text-sm text-muted-foreground">Expires ' + expiry + '</span>' +
+        '<span class="text-sm text-muted-foreground">' + lastVisit + '</span>' +
+        '</button>'
+      );
+    }
+
+    viewMemberProfileHtml(m) {
+      const name = this.escapeHtml(m.full_name || 'Member');
+      const code = this.escapeHtml(m.member_code || '');
+      const plan = this.escapeHtml(m.plan_name || 'Standard Plan');
+      const joined = this.viewMembersJoined[m._id] || '';
+      const defaultIcon = window.PulseFit.defaultProfileIcon(m.full_name || 'Member');
+      const fields = [
+        ['Member code', code || '—'],
+        ['Phone (last 4)', m.phone_last4 ? this.escapeHtml(m.phone_last4) : '—'],
+        ['Member status', this.escapeHtml(m.status || '—')],
+        ['Plan', plan],
+        ['Membership ID', this.escapeHtml(m.membership_id || '—')],
+        ['Membership status', this.escapeHtml(m.membership_status || '—')],
+        ['Expiry date', m.expiry_date ? this.formatShortDate(m.expiry_date) : '—'],
+        ['Joined', joined ? this.formatShortDate(joined) : '—'],
+        ['Last check-in', m.last_checkin_at ? this.formatLastVisit(m.last_checkin_at) : 'Never']
+      ];
+      return (
+        '<div class="flex flex-wrap items-start gap-5">' +
+        '<span class="vm-profile-photo inline-flex h-24 w-24 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-2xl font-bold"><img class="h-full w-full object-cover" src="' + defaultIcon + '" alt="' + name + '"></span>' +
+        '<div class="min-w-0 flex-1">' +
+        '<h3 class="font-heading text-xl font-bold">' + name + '</h3>' +
+        '<p class="text-sm text-muted-foreground">' + code + ' · ' + plan + '</p>' +
+        '<dl class="mt-4 grid gap-x-6 gap-y-3 sm:grid-cols-2">' +
+        fields
+          .map(
+            ([label, value]) =>
+              '<div><dt class="text-xs font-medium text-muted-foreground">' + label + '</dt><dd class="mt-0.5 text-sm font-semibold">' + value + '</dd></div>'
+          )
+          .join('') +
+        '</dl></div></div>'
+      );
+    }
+
+    // Lazy photo loading for the list: only rows actually visible (plus
+    // a 100px margin) fetch their photo, one authenticated fetch per
+    // visible photo; the blob cache in supabase-client.js reuses it.
+    // Members without a photo (data-has-photo="") keep the default
+    // icon and are never fetched.
+    observeViewMemberPhotos() {
+      if (this._vmPhotoObserver) this._vmPhotoObserver.disconnect();
+      const imgs = document.querySelectorAll('#vm-list .vm-photo img');
+      if (!('IntersectionObserver' in window)) {
+        imgs.forEach((img) => {
+          if (img.getAttribute('data-has-photo') === '1') {
+            window.PulseFit.loadMemberPhoto(img, img.getAttribute('data-member-id'), img.getAttribute('data-member-name'));
+          }
+        });
+        return;
+      }
+      this._vmPhotoObserver = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const img = entry.target;
+          this._vmPhotoObserver.unobserve(img);
+          if (img.getAttribute('data-has-photo') !== '1') return;
+          window.PulseFit.loadMemberPhoto(img, img.getAttribute('data-member-id'), img.getAttribute('data-member-name'));
+        });
+      }, { rootMargin: '100px' });
+      imgs.forEach((img) => this._vmPhotoObserver.observe(img));
+    }
+
+    openViewMemberProfile(memberId) {
+      if (!memberId) return;
+      this.viewMembersOpenId = memberId;
+      this.renderViewMembers();
+    }
+
+    // Two-level back: profile open → back to the list; list → back to
+    // the Members tab.
+    handleViewMembersBack() {
+      if (this.viewMembersOpenId) {
+        this.viewMembersOpenId = null;
+        this.renderViewMembers();
+        return;
+      }
+      this.selectOwnerTab('members');
+    }
+
+    exportViewMembersCsv() {
+      const rows = [['Member Code', 'Full Name', 'Phone Last 4', 'Plan', 'Membership Status', 'Expiry Date', 'Last Check-in', 'Joined Date']];
+      this.viewMembersFilteredRows().forEach((m) => {
+        const joined = this.viewMembersJoined[m._id] || '';
+        rows.push([
+          m.member_code || '',
+          m.full_name || '',
+          m.phone_last4 || '',
+          m.plan_name || '',
+          m.membership_status || '',
+          m.expiry_date ? new Date(m.expiry_date).toLocaleDateString() : '',
+          m.last_checkin_at ? new Date(m.last_checkin_at).toLocaleDateString() : 'Never',
+          joined ? new Date(joined).toLocaleDateString() : ''
+        ]);
+      });
+      this.downloadCsv(rows, 'pulsefit-members.csv');
     }
 
     exportCsv(list, filename) {
