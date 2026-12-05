@@ -530,7 +530,7 @@ BEGIN
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_rows
     FROM (
       SELECT m._id, m.full_name, m.member_code, m.phone_last4, m.status,
-             m.last_checkin_at,
+             m.last_checkin_at, m.photo_path,
              COALESCE(p.name, 'No Active Plan') AS plan_name,
              sub._id AS membership_id, sub.status AS membership_status,
              sub.expiry_date
@@ -1023,7 +1023,8 @@ BEGIN
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_result
     FROM (
       SELECT _id, member_code, full_name, email_hash, phone_hash,
-             phone_last4, status, joined_at, last_checkin_at, fitness_profile
+             phone_last4, status, joined_at, last_checkin_at, fitness_profile,
+             photo_path
         FROM public.members
        -- H5: non-owner staff see only members with a membership at one
        -- of their branches (members have no branch column). A member
@@ -1251,7 +1252,8 @@ BEGIN
       'phone_encrypted', v_member.phone_encrypted,
       'phone_last4', v_member.phone_last4,
       'joined_at', v_member.joined_at,
-      'fitness_profile', v_member.fitness_profile
+      'fitness_profile', v_member.fitness_profile,
+      'photo_path', v_member.photo_path
     ),
     'branch', CASE WHEN v_branch._id IS NOT NULL THEN to_jsonb(v_branch)
       ELSE jsonb_build_object('name', 'Gomti Nagar Flagship') END,

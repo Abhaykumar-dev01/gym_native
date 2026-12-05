@@ -11,7 +11,7 @@
 #   Phase 1  - checks the project is reachable (the project must already
 #              exist in the dashboard; this script does not create it)
 #   Phase 2  - runs the migrations with `npx supabase db push --remote`,
-#              in the RIGHT order (001, 005, 002, 006, 003, 007)
+#              in the RIGHT order (001, 005, 009, 002, 006, 003, 007, 008)
 #   Phase 2b - enables pg_cron + pg_net (a small 000_extensions.sql
 #              migration the script creates — see below)
 #   Phase 3  - pulls the 11 Edge Functions from GitHub if they are missing,
@@ -29,7 +29,11 @@
 #   `db push` applies every migration file in the folder, in filename
 #   order — but this project needs 001, 005, 002, 006, 003, 007, 008 (003
 #   needs the sequence created in 005; 008 grants service_role on tables
-#   that only exist after 001-007) and 004 last. So the script runs
+#   that only exist after 001-007) and 004 last. 009 (member profile
+#   photos) adds members.photo_path, which 003 now selects — so 009
+#   must land BEFORE 003 runs. It is deliberately NOT held back in
+#   stage A, so it applies with 001/005, ahead of 003 in stage C.
+#   So the script runs
 #   db push in stages, temporarily moving the not-yet-wanted files out
 #   of supabase/migrations/ and moving them back after each push. The
 #   files themselves are never renamed, so the migration history table
@@ -426,7 +430,7 @@ fi
 # Stage A: 000, 001, 005
 if ! step_done "migration-stage-a"; then
   hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql 008_service_role_grants.sql
-  db_push_stage "000 extensions, 001 schema, 005 login attempts"
+  db_push_stage "000 extensions, 001 schema, 005 login attempts, 009 profile photos"
   restore_all
   mark_done "migration-stage-a"
 else
@@ -606,14 +610,14 @@ echo ""
 echo "== Phase 8: smoke checks =="
 npx --yes supabase functions list > "$TMPDIR/fn-list.txt" 2>&1
 missing=""
-for f in login seed qr-checkin qr-payload register-member renew-member messages invoice-view nightly-job command audit-log; do
+for f in login seed qr-checkin qr-payload register-member renew-member messages invoice-view nightly-job command audit-log profile-photo; do
   grep -q "$f" "$TMPDIR/fn-list.txt" || missing="$missing $f"
 done
 if [ -n "$missing" ]; then
   echo "FAILED: these functions are missing from the live list:$missing"
   exit 1
 fi
-echo "  OK: all 11 functions are live"
+echo "  OK: all 12 functions are live"
 
 # Owner sign-in through the login function (proves seed + login + session allowlist).
 login_code=$(curl -sS -o "$TMPDIR/login-out.json" -w "%{http_code}" -X POST \

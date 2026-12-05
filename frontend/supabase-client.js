@@ -248,6 +248,14 @@
       }
       return res.text();
     }
+    if (opts.expect === 'blob') {
+      if (!res.ok) {
+        var blobErr = new Error('Request failed (' + res.status + ')');
+        blobErr.status = res.status;
+        throw blobErr;
+      }
+      return res.blob();
+    }
     if (opts.expect === 'none') {
       if (!res.ok) {
         var noneErr = new Error('Request failed (' + res.status + ')');
@@ -668,6 +676,177 @@
     return unwrapCommandResult(res, 'RESEND_MESSAGE');
   }
 
+  // --- Member profile photos (migration 009) ---
+  // Photos live in the private `member-photos` Storage bucket; the
+  // database stores only the ENCRYPTED object path (members.photo_path).
+  // The browser NEVER sees a path or a URL: a photo is fetched as raw
+  // image bytes from the profile-photo Edge Function (GET
+  // /functions/v1/profile-photo?member_id=...) and displayed from an
+  // in-memory blob URL. A member with no photo gets a client-generated
+  // initials avatar (defaultProfileIcon()) — an SVG data URI, no
+  // storage needed. Uploads also never touch Storage directly: the
+  // resized photo goes to the server as base64 JPEG inside the
+  // register-member / CMD_UPDATE_MEMBER_PHOTO call.
+
+  var MEMBER_PHOTO_SIZE = 200;
+  var MEMBER_PHOTO_QUALITY = 0.8;
+  var _photoBlobCache = {};
+
+  // Initials for the fallback avatar: first letters of the first two
+  // words ("Maya Thompson" -> "MT"); one word -> its first two letters.
+  function memberInitials(fullName) {
+    var parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return '?';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+  }
+
+  // Deterministic background colour for a name: a small string hash
+  // mapped to a hue, so the same member always gets the same colour.
+  function _nameHue(fullName) {
+    var hash = 0;
+    var name = String(fullName || '');
+    for (var i = 0; i < name.length; i++) {
+      hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+    }
+    return hash % 360;
+  }
+
+  // Default profile icon: an SVG data-URI initials avatar (200x200).
+  // No storage, no fetch — shown whenever a member has no photo (or
+  // the photo fails to load).
+  function defaultProfileIcon(fullName) {
+    var initials = memberInitials(fullName);
+    var hue = _nameHue(fullName);
+    var svg =
+      "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>" +
+      "<rect width='200' height='200' fill='hsl(" + hue + ", 55%, 45%)'/>" +
+      "<text x='50%' y='50%' font-family='Arial, sans-serif' font-size='80' font-weight='bold' fill='#ffffff' text-anchor='middle' dominant-baseline='middle'>" +
+      initials +
+      "</text></svg>";
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
+  // Resize an image File to a 200x200 JPEG Blob (centre square crop, so
+  // the photo fills the round avatar). Rejects when the file is not a
+  // readable image. The original file never leaves the browser.
+  function resizeMemberPhoto(file) {
+    return new Promise(function (resolve, reject) {
+      if (!file || file.type.indexOf('image/') !== 0) {
+        reject(new Error('Please choose an image file.'));
+        return;
+      }
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        URL.revokeObjectURL(url);
+        try {
+          var side = Math.min(img.width, img.height);
+          var sx = (img.width - side) / 2;
+          var sy = (img.height - side) / 2;
+          var canvas = document.createElement('canvas');
+          canvas.width = MEMBER_PHOTO_SIZE;
+          canvas.height = MEMBER_PHOTO_SIZE;
+          var ctx = canvas.getContext('2d');
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, MEMBER_PHOTO_SIZE, MEMBER_PHOTO_SIZE);
+          canvas.toBlob(
+            function (blob) {
+              if (blob) resolve(blob);
+              else reject(new Error('Could not resize the photo. Try another image.'));
+            },
+            'image/jpeg',
+            MEMBER_PHOTO_QUALITY
+          );
+        } catch (e) {
+          reject(new Error('Could not resize the photo. Try another image.'));
+        }
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('That file could not be read as an image.'));
+      };
+      img.src = url;
+    });
+  }
+
+  // Blob -> base64 (no data-URI prefix), for sending a resized photo to
+  // the server inside a command (register-member / CMD_UPDATE_MEMBER_PHOTO).
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var result = String(reader.result || '');
+        var comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = function () {
+        reject(new Error('Could not read the photo.'));
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // Fetch a member's photo bytes from the profile-photo Edge Function
+  // and return an in-memory blob URL (cached per member for the page
+  // session). Returns null when there is no photo (404) or the fetch
+  // fails — callers fall back to defaultProfileIcon(). Never throws:
+  // photos are decorative.
+  async function memberPhotoBlob(memberId) {
+    try {
+      if (!memberId) return null;
+      var cached = _photoBlobCache[memberId];
+      if (cached) return cached;
+      var blob = await api('/functions/v1/profile-photo?member_id=' + encodeURIComponent(memberId), {
+        method: 'GET',
+        expect: 'blob'
+      });
+      if (!blob) return null;
+      var url = URL.createObjectURL(blob);
+      _photoBlobCache[memberId] = url;
+      return url;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Load a member's photo into an <img> (blob URL when the member has
+  // a photo, the default initials icon otherwise). Never throws.
+  async function loadMemberPhoto(imgEl, memberId, fullName) {
+    if (!imgEl) return;
+    var fallback = defaultProfileIcon(fullName);
+    if (!memberId) {
+      imgEl.src = fallback;
+      return;
+    }
+    var url = await memberPhotoBlob(memberId);
+    if (!url) {
+      imgEl.src = fallback;
+      return;
+    }
+    imgEl.onerror = function () {
+      imgEl.onerror = null;
+      imgEl.src = fallback;
+    };
+    imgEl.src = url;
+  }
+
+  // Upload a new photo for a member and record it (CMD_UPDATE_MEMBER_PHOTO).
+  // Resizes on this device, sends base64 to the server (which writes
+  // `<member_id>.jpg` and stores the encrypted path), and drops the
+  // cached blob URL so the next load fetches the new photo. Returns the
+  // updated member row.
+  async function updateMemberPhoto(memberId, file) {
+    var blob = await resizeMemberPhoto(file);
+    var photoData = await blobToBase64(blob);
+    var result = await command('CMD_UPDATE_MEMBER_PHOTO', { member_id: memberId, photo_data: photoData });
+    var oldUrl = _photoBlobCache[memberId];
+    if (oldUrl) {
+      try { URL.revokeObjectURL(oldUrl); } catch (e) {}
+      delete _photoBlobCache[memberId];
+    }
+    return result;
+  }
+
   window.PulseFit = {
     isConfigured: isConfigured,
     sb: sb,
@@ -684,6 +863,13 @@
     mustChangePassword: mustChangePassword,
     isPasswordChangeRequired: isPasswordChangeRequired,
     reissueMemberOtp: reissueMemberOtp,
+    memberInitials: memberInitials,
+    defaultProfileIcon: defaultProfileIcon,
+    resizeMemberPhoto: resizeMemberPhoto,
+    blobToBase64: blobToBase64,
+    memberPhotoBlob: memberPhotoBlob,
+    loadMemberPhoto: loadMemberPhoto,
+    updateMemberPhoto: updateMemberPhoto,
     signOut: signOut,
     query: query,
     command: command,

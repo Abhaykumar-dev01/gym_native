@@ -253,6 +253,7 @@
         this.renderVisitsScreen(this.portalData);
         this.renderPlanScreen(this.portalData);
         this.renderProfileScreen(this.portalData);
+        this.setMemberPhoto(this.portalData);
       } catch (err) {
         console.error('[Member Portal] CQRS Load Error:', err);
       }
@@ -734,6 +735,36 @@
         this.replaceExactText('maya.thompson@pulsefit.club', member.email);
       }
     }
+
+    // Member profile photo (migration 009): show the member's own
+    // photo in the header avatar and the profile panel, or the
+    // default initials icon when there is no photo (or the load
+    // fails). The two <img> tags in member_dashboard.html are a
+    // hardcoded demo photo (randomuser.me) — they are replaced here,
+    // never left as-is. Member self-upload is out of scope for V1:
+    // the owner/staff set the photo at registration or from the
+    // member row.
+    setMemberPhoto(data) {
+      const member = data && data.member;
+      if (!member) return;
+      const name = member.full_name || 'Member';
+      const avatars = [
+        document.querySelector('header img'),
+        document.querySelector('[data-member-panel="profile"] img')
+      ].filter(Boolean);
+      if (avatars.length === 0) return;
+      if (!member.photo_path) {
+        avatars.forEach((img) => {
+          img.src = window.PulseFit.defaultProfileIcon(name);
+          img.alt = name;
+        });
+        return;
+      }
+      avatars.forEach((img) => {
+        window.PulseFit.loadMemberPhoto(img, member._id, name);
+      });
+    }
+
         bindActions() {
       const getBtn = (text) =>
         Array.from(document.querySelectorAll('button, a')).find(

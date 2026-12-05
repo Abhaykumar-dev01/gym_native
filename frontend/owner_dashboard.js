@@ -383,9 +383,16 @@
                     ' ' +
                     `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
 
+                  // Profile photo (migration 009): same pill styling.
+                  // Handled by the delegated .change-photo-btn click
+                  // in bindActions (section 7).
+                  actionHtml +=
+                    ' ' +
+                    `<button type="button" class="change-photo-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Change photo</button>`;
+
                   return (
                     '<tr class="border-t border-border">' +
-                    `<td class="py-3.5 pr-4 font-medium">${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
+                    `<td class="py-3.5 pr-4 font-medium"><span class="member-photo inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary align-middle text-xs font-bold" style="margin-right:8px;vertical-align:middle;" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${this.escapeHtml(m.full_name || 'Member')}" data-has-photo="${m.photo_path ? '1' : ''}"></span>${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
                     `<td class="py-3.5 pr-4 text-sm">${plan}</td>` +
                     `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${lastVisit}</td>` +
                     `<td class="py-3.5">${actionHtml}</td>` +
@@ -430,6 +437,11 @@
                 .join('');
         }
       }
+
+      // Profile photos (migration 009): fill the .member-photo circles
+      // rendered above — photo when the member has one, the default
+      // initials icon otherwise.
+      this.fillMemberPhotos();
     }
 
     openRenewMemberModal(memberId, memberName) {
@@ -1008,6 +1020,17 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           return;
         }
 
+        // Profile photo (migration 009).
+        const changePhotoBtn = e.target.closest('.change-photo-btn');
+        if (changePhotoBtn) {
+          e.preventDefault();
+          this.openChangePhotoModal(
+            changePhotoBtn.getAttribute('data-member-id'),
+            changePhotoBtn.getAttribute('data-member-name') || 'Member'
+          );
+          return;
+        }
+
         const resendBtn = e.target.closest('[data-resend-message-id]');
         if (resendBtn) {
           e.preventDefault();
@@ -1123,6 +1146,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '<label style="font-size:13px;font-weight:600;color:#334155;">Email<input name="email" type="email" required style="' + fieldStyle + '" placeholder="kabir@gym.com"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Phone (10 digits)<input name="phone" type="tel" pattern="[0-9]{10}" maxlength="10" required style="' + fieldStyle + '" placeholder="9876543210"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Date of Birth<input name="date_of_birth" type="date" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Optional — needed for phone + date-of-birth password reset.</span></label>' +
+        '<label style="font-size:13px;font-weight:600;color:#334155;">Profile Photo (optional)<input name="photo" id="pf-add-member-photo" type="file" accept="image/*" style="' + fieldStyle + '"/><span style="display:block;margin-top:4px;font-size:12px;font-weight:400;color:#64748b;">Shown next to the member in the directory. Resized to 200x200 on this device before upload.</span><img id="pf-add-member-photo-preview" alt="Photo preview" style="display:none;margin-top:8px;width:72px;height:72px;border-radius:50%;object-fit:cover;"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Initial Password<input name="password" type="password" minlength="6" placeholder="Leave blank for a generated password" style="' + fieldStyle + '"/></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Membership Plan<select name="plan_id" required style="' + fieldStyle + '">' + planOptions + '</select></label>' +
         '<label style="font-size:13px;font-weight:600;color:#334155;">Home Branch<select name="home_branch_id" required style="' + fieldStyle + '">' + branchOptions + '</select></label>' +
@@ -1131,6 +1155,23 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         '</form>';
 
       this.openModal('Add Member Account', formHtml);
+
+      // Profile photo (migration 009): live preview of the chosen file.
+      const photoInput = document.getElementById('pf-add-member-photo');
+      if (photoInput) {
+        photoInput.addEventListener('change', () => {
+          const file = photoInput.files && photoInput.files[0];
+          const preview = document.getElementById('pf-add-member-photo-preview');
+          if (!preview) return;
+          if (!file) {
+            preview.style.display = 'none';
+            preview.removeAttribute('src');
+            return;
+          }
+          preview.src = URL.createObjectURL(file);
+          preview.style.display = 'block';
+        });
+      }
 
       const form = document.getElementById('pf-add-member-form');
       form.addEventListener('submit', async (e) => {
@@ -1154,11 +1195,37 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         // without a DOB simply cannot use phone + DOB forgot-password
         // until one is set (see the helper text on the field).
         if (!params.date_of_birth) delete params.date_of_birth;
+        // Profile photo (migration 009): a File is never sent to the
+        // command — resize it on this device and send base64 instead.
+        // The server writes `<member_id>.jpg` and stores the encrypted
+        // path. A resize failure aborts the submit with the error shown
+        // (the member is not created half-registered).
+        delete params.photo;
+        const photoFile = photoInput && photoInput.files ? photoInput.files[0] : null;
+        if (photoFile) {
+          try {
+            const blob = await window.PulseFit.resizeMemberPhoto(photoFile);
+            params.photo_data = await window.PulseFit.blobToBase64(blob);
+          } catch (err) {
+            errBox.textContent = err.message || 'Photo upload failed.';
+            errBox.style.display = 'block';
+            btn.disabled = false;
+            btn.textContent = 'Create Member & Generate Invoice';
+            return;
+          }
+        }
 
         try {
           const result = await this.apiCommand('CMD_ADD_MEMBER', params);
           this.closeModal();
           await this.loadAllMetrics();
+          // The photo write can fail after registration succeeds — the
+          // member exists either way, so say so plainly.
+          const photoNote = result && result.photo_error
+            ? '<p style="font-size:13px;line-height:1.5;color:#b91c1c;margin:14px 0 0;">The profile photo was not attached (' +
+              this.escapeHtml(result.photo_error) +
+              '). Use "Change photo" on the member row to add it.</p>'
+            : '';
           // Registration confirmation on WhatsApp: open the prefilled chat in
           // the same submit handler (a user gesture, so it is not blocked).
           // If the popup is blocked, the modal below carries the link.
@@ -1171,7 +1238,7 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
                 '</strong>. If it did not open, tap below.</p>' +
                 '<a href="' +
                 this.escapeHtml(result.whatsapp.url) +
-                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>'
+                '" target="_blank" rel="noopener" style="display:block;margin-top:14px;padding:11px;background:#25d366;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;text-align:center;text-decoration:none;">Send on WhatsApp</a>' + photoNote
             );
           }
         } catch (err) {
@@ -1409,6 +1476,95 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
           errBox.style.display = 'block';
           btn.disabled = false;
           btn.textContent = 'Re-issue OTP';
+        }
+      });
+    }
+
+    // Member profile photos (migration 009): fill every .member-photo
+    // circle in the directory table. A member with a photo gets the
+    // photo bytes as an <img>; without one (or when the load fails) the
+    // circle shows the default initials icon. Never throws — photos are
+    // decorative. Blob URLs are cached in memory by window.PulseFit,
+    // so re-hydrating the table does not re-fetch them.
+    fillMemberPhotos() {
+      const spans = document.querySelectorAll('.member-photo');
+      spans.forEach((span) => {
+        const memberId = span.getAttribute('data-member-id') || '';
+        const name = span.getAttribute('data-member-name') || 'Member';
+        const hasPhoto = span.getAttribute('data-has-photo') === '1';
+        const img = document.createElement('img');
+        img.alt = name;
+        img.style.width = '100%';
+        img.style.height = '100%';
+        img.style.objectFit = 'cover';
+        span.appendChild(img);
+        if (!hasPhoto) {
+          img.src = window.PulseFit.defaultProfileIcon(name);
+          return;
+        }
+        window.PulseFit.loadMemberPhoto(img, memberId, name);
+      });
+    }
+
+    // Change a member's profile photo (migration 009): pick a file and
+    // save it — resize + base64 + CMD_UPDATE_MEMBER_PHOTO all happen
+    // inside window.PulseFit.updateMemberPhoto. Same modal shape as
+    // openReissueOtpModal.
+    openChangePhotoModal(memberId, memberName) {
+      const bodyHtml =
+        `<div style="display:grid;gap:16px;font-size:14px;color:#334155;">` +
+        `<div id="pf-change-photo-err" style="display:none;padding:10px;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;"></div>` +
+        `<p style="margin:0;">Change the profile photo for <strong>${this.escapeHtml(memberName)}</strong>. The photo is resized to 200x200 on this device before upload.</p>` +
+        `<label style="font-size:13px;font-weight:600;color:#334155;">New photo<input id="pf-change-photo-input" type="file" accept="image/*" style="display:block;width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:4px;font-size:14px;background-color:#ffffff;color:#0f172a;"/></label>` +
+        `<img id="pf-change-photo-preview" alt="Photo preview" style="display:none;width:96px;height:96px;border-radius:50%;object-fit:cover;"/>` +
+        `<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;">` +
+        `<button type="button" id="pf-change-photo-back-btn" style="padding:10px 16px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Go back</button>` +
+        `<button type="button" id="pf-change-photo-save-btn" style="padding:10px 16px;border:none;background:#047857;color:#ffffff;border-radius:8px;font-weight:600;font-size:14px;cursor:pointer;">Save photo</button>` +
+        `</div>` +
+        `</div>`;
+
+      this.openModal('Change profile photo', bodyHtml);
+
+      const input = document.getElementById('pf-change-photo-input');
+      const preview = document.getElementById('pf-change-photo-preview');
+      input.addEventListener('change', () => {
+        const file = input.files && input.files[0];
+        if (!file) {
+          preview.style.display = 'none';
+          preview.removeAttribute('src');
+          return;
+        }
+        preview.src = URL.createObjectURL(file);
+        preview.style.display = 'block';
+      });
+
+      document.getElementById('pf-change-photo-back-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        this.closeModal();
+      });
+
+      document.getElementById('pf-change-photo-save-btn').addEventListener('click', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('pf-change-photo-save-btn');
+        const errBox = document.getElementById('pf-change-photo-err');
+        errBox.style.display = 'none';
+        const file = input.files && input.files[0];
+        if (!file) {
+          errBox.textContent = 'Choose a photo first.';
+          errBox.style.display = 'block';
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+        try {
+          await window.PulseFit.updateMemberPhoto(memberId, file);
+          this.closeModal();
+          await this.loadAllMetrics();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Save photo';
         }
       });
     }

@@ -35,6 +35,15 @@
 // are exempt by design — see those functions). That includes staff
 // running commands here: change the password first.
 //
+// CMD_UPDATE_MEMBER_PHOTO: staff with can_manage_billing records a
+// member's new profile photo (migration 009). The frontend sends the
+// resized photo as base64 JPEG (photo_data); the server validates it
+// (JPEG magic bytes, <= 1 MB), writes `<member_id>.jpg` to the
+// private bucket, and stores the encrypted path. The server derives
+// the path from the member id — the client never supplies a path —
+// and non-owners are branch-scoped (M4 pattern). Returns the updated
+// member row.
+//
 // CMD_GUEST_CHECKIN: ANONYMOUS — the frontend calls it with no
 // Authorization header because the guest pass code IS the credential
 // (old POST /api/kiosk/guest-checkin -> redeemGuestPass). Auth is skipped
@@ -72,6 +81,7 @@ import {
   reissueMemberOtp,
   renewMemberSubscription,
   syncExpiredMemberStatuses,
+  updateMemberPhoto,
   updateMemberProfile,
   updateMemberSubscription,
   updateMembershipPlan,
@@ -128,6 +138,7 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
         email: String(params.email || "").trim().toLowerCase(),
         phone: String(params.phone || "").replace(/\D/g, ""),
         password: String(params.password || ""),
+        photo_data: typeof params.photo_data === "string" ? params.photo_data : "",
         plan_id: String(params.plan_id || ""),
         home_branch_id: String(params.home_branch_id || ""),
         payment_mode: String(params.payment_mode || "UPI"),
@@ -176,6 +187,25 @@ const COMMAND_REGISTRY: Record<string, RegistryEntry> = {
       // N1: rate-limited per IP inside reissueMemberOtp (purpose
       // 'reissue-otp', 5 failed / 15 min; only failures consume budget).
       return await reissueMemberOtp(db, String(params.member_id), ip ?? "unknown");
+    },
+  },
+
+  CMD_UPDATE_MEMBER_PHOTO: {
+    userType: "staff",
+    permission: "can_manage_billing",
+    handler: async (db, params, profile) => {
+      if (!params.member_id || !isValidUuid(params.member_id)) {
+        throw err400("Valid member_id is required.");
+      }
+      // The frontend sends the resized photo as base64 JPEG
+      // (photo_data); updateMemberPhoto validates it, writes
+      // `<member_id>.jpg`, and records the encrypted path. The path
+      // is derived server-side from the member id — never accepted
+      // from the client — and non-owners are branch-scoped (M4).
+      return await updateMemberPhoto(db, String(params.member_id), params.photo_data, {
+        role: (profile as CallerProfile).role,
+        branch_ids: (profile as CallerProfile).branch_ids,
+      });
     },
   },
 

@@ -72,6 +72,73 @@ export function waDigits(phoneDigits: string): string {
   return digits.length === 10 ? "91" + digits : digits;
 }
 
+// ---------------------------------------------------------------------------
+// Member profile photos (migration 009)
+// ---------------------------------------------------------------------------
+
+/** Supabase Storage bucket for member profile photos. */
+export const MEMBER_PHOTO_BUCKET = "member-photos";
+
+/** `<member_id>.jpg` — the only path ever stored (encrypted) in members.photo_path. */
+export function finalPhotoPath(memberId: string): string {
+  return `${memberId}.jpg`;
+}
+
+/** Max photo size after base64 decode: 1 MB (the bucket cap; the client resizes to ~100 KB first). */
+export const MEMBER_PHOTO_MAX_BYTES = 1048576;
+
+/**
+ * Decode + validate a client-supplied base64 JPEG (migration 009).
+ * The frontend resizes to 200x200 JPEG (quality 0.8) on canvas and
+ * sends the bytes as base64 — the photo never travels as a path or a
+ * URL, and the server derives the storage path from the member id.
+ * Rejects non-JPEG bytes (magic FF D8 FF) and anything over 1 MB.
+ * Pure function.
+ */
+export function decodePhotoData(photoData: unknown): Uint8Array {
+  if (typeof photoData !== "string" || !photoData.trim()) {
+    throw new ApiError("Photo data is required.", 400);
+  }
+  let bytes: Uint8Array;
+  try {
+    const binary = atob(photoData.trim());
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  } catch (_e) {
+    throw new ApiError("Photo data is not valid base64.", 400);
+  }
+  if (bytes.length > MEMBER_PHOTO_MAX_BYTES) {
+    throw new ApiError("Photo is too large (max 1 MB).", 400);
+  }
+  if (bytes.length < 3 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
+    throw new ApiError("Photo must be a JPEG image.", 400);
+  }
+  return bytes;
+}
+
+/**
+ * Write a member's photo bytes to the private bucket (service-role
+ * client, upsert) and store the ENCRYPTED path in members.photo_path.
+ * The path is derived from the member id — the caller never supplies
+ * one. Returns the encrypted path. Throws on a Storage or DB error;
+ * callers that must not fail the outer flow (registration) catch it
+ * and report photo_error instead.
+ */
+async function storeMemberPhoto(db: Db, memberId: string, bytes: Uint8Array): Promise<string> {
+  const finalPath = finalPhotoPath(memberId);
+  const { error: upErr } = await db.storage
+    .from(MEMBER_PHOTO_BUCKET)
+    .upload(finalPath, bytes, { contentType: "image/jpeg", upsert: true });
+  if (upErr) throw new Error(upErr.message);
+  const encryptedPath = await encryptText(finalPath);
+  const { error: photoErr } = await db
+    .from("members")
+    .update({ photo_path: encryptedPath })
+    .eq("_id", memberId);
+  if (photoErr) throw new Error(photoErr.message);
+  return encryptedPath;
+}
+
 /**
  * Signed, expiring invoice-view link (M6). The raw invoice UUID is never
  * exposed as a bearer link any more: the URL carries `exp` (now + 7 days,
@@ -349,6 +416,14 @@ export interface CreateMemberInput {
   phone: string;
   /** Optional: when omitted a 6-digit registration OTP is generated server-side (H2). */
   password?: string;
+  /**
+   * Optional: the resized photo as base64 JPEG (migration 009).
+   * createMemberWithMembership decodes + validates it, writes
+   * `<member_id>.jpg` to the private bucket, and stores the
+   * encrypted path; a failure never fails the registration — it
+   * is reported as photo_error in the response instead.
+   */
+  photo_data?: string;
   plan_id: string;
   home_branch_id: string;
   payment_mode?: string;
@@ -447,6 +522,23 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
     .select("_id")
     .single();
   if (memberErr) throw new ApiError(memberErr.message, 500);
+
+  // Member photo (migration 009): the frontend sends the resized
+  // photo as base64 JPEG (photo_data) — the member does not exist yet
+  // at upload time, so the photo can only be stored after the insert.
+  // The server decodes + validates it, writes `<member_id>.jpg` to
+  // the private bucket, and stores the ENCRYPTED path. A failure here
+  // never fails the registration — the member, membership and invoice
+  // already exist; the caller reports photo_error and the owner can
+  // attach the photo again from the member row.
+  let photoError: string | null = null;
+  if (data.photo_data) {
+    try {
+      await storeMemberPhoto(db, String(member._id), decodePhotoData(data.photo_data));
+    } catch (e) {
+      photoError = e instanceof Error ? e.message : "Photo upload failed.";
+    }
+  }
 
   // Supabase Auth user + profile, so the member can sign in with the
   // temporary password (see the header note for the failure policy).
@@ -565,6 +657,7 @@ export async function createMemberWithMembership(db: Db, data: CreateMemberInput
     branch_name: branch.name,
     start_date: nowStr,
     expiry_date: expiryDate.toISOString(),
+    ...(photoError ? { photo_error: photoError } : {}),
     whatsapp: { url: whatsappUrl, message: whatsappMessage },
   };
 }
@@ -1603,6 +1696,65 @@ export async function updateMemberProfile(
     .single();
   if (error) throw new ApiError(error.message, 500);
   if (!updated) throw new Error("Member not found.");
+  return updated;
+}
+
+/**
+ * Set a member's profile photo (migration 009, CMD_UPDATE_MEMBER_PHOTO).
+ * The frontend sends the resized photo as base64 JPEG (photo_data);
+ * this function decodes + validates it, writes `<member_id>.jpg` to
+ * the private bucket (service-role client), and stores the ENCRYPTED
+ * path. The server derives the path from the member id — the client
+ * never supplies a path, so a caller can never point a member at a
+ * photo that is not theirs. Branch scoping follows
+ * resendWhatsappMessage (M4): owners bypass, other staff must share
+ * a branch with the member via a membership. Returns the updated
+ * member row (same columns as updateMemberProfile, plus photo_path,
+ * which is ciphertext — the frontend treats non-null as "has photo"
+ * and never decodes it).
+ */
+export async function updateMemberPhoto(
+  db: Db,
+  memberIdStr: string,
+  photoData: unknown,
+  caller?: { role: string; branch_ids: string[] } | null,
+) {
+  if (!isValidUuid(memberIdStr)) throw new ApiError("Member not found.", 404);
+  const memberId = String(memberIdStr);
+  const bytes = decodePhotoData(photoData);
+  const { data: member, error: memberErr } = await db
+    .from("members")
+    .select("_id")
+    .eq("_id", memberId)
+    .maybeSingle();
+  if (memberErr) throw new ApiError(memberErr.message, 500);
+  if (!member) throw new ApiError("Member not found.", 404);
+
+  // M4 branch scoping (owner bypasses; everyone else must share a branch
+  // with the member via that member's memberships).
+  if (caller && caller.role !== "owner") {
+    const { data: memberships, error: memErr } = await db
+      .from("memberships")
+      .select("home_branch_id")
+      .eq("member_id", memberId);
+    if (memErr) throw new ApiError(memErr.message, 500);
+    const inScope = (memberships ?? []).some((m: Record<string, unknown>) =>
+      caller.branch_ids.includes(String(m.home_branch_id))
+    );
+    if (!inScope) throw new ApiError("Member not found.", 404);
+  }
+
+  await storeMemberPhoto(db, memberId, bytes);
+
+  const returningCols =
+    "_id, member_code, full_name, email_hash, phone_hash, phone_last4, status, joined_at, last_checkin_at, fitness_profile, photo_path";
+  const { data: updated, error } = await db
+    .from("members")
+    .select(returningCols)
+    .eq("_id", memberId)
+    .single();
+  if (error) throw new ApiError(error.message, 500);
+  if (!updated) throw new ApiError("Member not found.", 404);
   return updated;
 }
 

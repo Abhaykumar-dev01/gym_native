@@ -17,6 +17,12 @@
 //   * date_of_birth (optional, YYYY-MM-DD) is stored in
 //     fitness_profile and is the member's forgot-password recovery
 //     credential; an invalid value fails registration (400).
+//   * photo_data (optional, migration 009): the resized photo as
+//     base64 JPEG. createMemberWithMembership decodes + validates it,
+//     writes `<member_id>.jpg` to the private bucket, and stores the
+//     encrypted path; the response carries photo_error when that
+//     fails — the registration itself still succeeds (201) and the
+//     photo can be attached again from the member row.
 // Creates member + membership + invoice (same invoice-number scheme
 // 'INV-' + Date.now() and same 18% GST math), builds the WhatsApp wa.me
 // prefilled message (credentials + invoice link), logs the REDACTED
@@ -79,6 +85,7 @@ Deno.serve(async (req: Request) => {
       email: String(params.email || "").trim().toLowerCase(),
       phone: String(params.phone || "").replace(/\D/g, ""),
       password: String(params.password || ""),
+      photo_data: typeof params.photo_data === "string" ? params.photo_data : "",
       plan_id: String(params.plan_id || ""),
       home_branch_id: String(params.home_branch_id || ""),
       payment_mode: String(params.payment_mode || "UPI"),
