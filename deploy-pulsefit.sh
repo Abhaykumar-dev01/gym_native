@@ -82,6 +82,9 @@
 #     into .env, so a re-run reuses them instead of generating new ones.
 #   - --clean clears .deploy-state/ and the CLI link marker and runs a fresh
 #     deploy (for residues from failed attempts). .env is never touched.
+#   - 003_rpc.sql is re-applied automatically when it changes (tracked by
+#     a hash in .deploy-state/): `db push` never re-runs an applied
+#     migration, so without this an edited 003 would never reach the DB.
 #   - .env is added to .gitignore automatically. Never commit it.
 # ============================================================================
 set -euo pipefail
@@ -455,6 +458,27 @@ if ! step_done "migration-stage-c"; then
   mark_done "migration-stage-c"
 else
   echo "  skip: stage C (already done)"
+fi
+
+# Re-apply 003 RPCs when the file changed: `db push` only applies NEW
+# migration versions, so an edited 003_rpc.sql (e.g. a new column such
+# as members.photo_path from 009) would otherwise never reach the live
+# DB — the old manual fix was re-running 003 in the SQL editor. This
+# block replaces that manual step. 003 is fully idempotent (CREATE OR
+# REPLACE FUNCTION, CREATE SEQUENCE IF NOT EXISTS, REVOKE), so
+# re-running it is safe; the hash file makes it a no-op when 003 is
+# unchanged. Only 003 gets this treatment — other migrations are not
+# verified idempotent, so a changed one still needs a new migration
+# (or --clean for a new file).
+mkdir -p .deploy-state
+CURRENT_003_HASH="$(sha256sum supabase/migrations/003_rpc.sql | awk '{ print $1 }')"
+if [ ! -f .deploy-state/003-reapply.hash ] || [ "$(cat .deploy-state/003-reapply.hash)" != "$CURRENT_003_HASH" ]; then
+  echo "  003_rpc.sql changed since last deploy — re-applying it..."
+  npx --yes supabase migration repair --status reverted 003 --remote --password "$SUPABASE_DB_PASSWORD" || true
+  db_push "003 RPCs (re-apply after edit)"
+  echo "$CURRENT_003_HASH" > .deploy-state/003-reapply.hash
+else
+  echo "  skip: 003 RPCs unchanged since last deploy"
 fi
 
 # Reload the PostgREST schema cache. (Hosted Supabase also reloads it
