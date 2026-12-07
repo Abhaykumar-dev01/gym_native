@@ -652,6 +652,26 @@ DECLARE
   v_visits_7d integer;
   v_visits_3m integer;
   v_visits_6m integer;
+  -- Visit trend deltas (equal windows; see the delta block below).
+  v_7d_cur integer;
+  v_7d_prev integer;
+  v_7d_pct numeric;
+  v_7d_state text;
+  v_3m_cur integer;
+  v_3m_prev integer;
+  v_3m_pct numeric;
+  v_3m_state text;
+  v_6m_cur integer;
+  v_6m_prev integer;
+  v_6m_pct numeric;
+  v_6m_state text;
+  v_label_7d_cur text;
+  v_label_7d_prev text;
+  v_label_3m_cur text;
+  v_label_3m_prev text;
+  v_label_6m_cur text;
+  v_label_6m_prev text;
+  v_visits_series jsonb;
   v_series jsonb;
   v_month_rev numeric;
   v_prev_rev numeric;
@@ -717,6 +737,49 @@ BEGIN
     WHERE checkin_at >= v_6m_start
       AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
 
+  -- Visit trend deltas: EQUAL windows only, so the comparison is honest.
+  -- 7 days is rolling: two back-to-back 168-hour blocks. 3/6 months use
+  -- COMPLETED calendar months (v_3m_start..v_cur_month), NOT the card's
+  -- partial-month window (v_3m_start..now), which would compare a longer
+  -- recent window against a shorter previous one.
+  SELECT COUNT(*)::int INTO v_7d_cur FROM public.gym_usage_logs
+    WHERE checkin_at >= v_7d_ago AND checkin_at < v_now
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_7d_prev FROM public.gym_usage_logs
+    WHERE checkin_at >= v_7d_ago - interval '7 days' AND checkin_at < v_7d_ago
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_3m_cur FROM public.gym_usage_logs
+    WHERE checkin_at >= v_3m_start AND checkin_at < v_cur_month
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_3m_prev FROM public.gym_usage_logs
+    WHERE checkin_at >= v_3m_start - interval '3 months' AND checkin_at < v_3m_start
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_6m_cur FROM public.gym_usage_logs
+    WHERE checkin_at >= v_6m_start AND checkin_at < v_cur_month
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+  SELECT COUNT(*)::int INTO v_6m_prev FROM public.gym_usage_logs
+    WHERE checkin_at >= v_6m_start - interval '6 months' AND checkin_at < v_6m_start
+      AND (v_branch_ids IS NULL OR branch_id = ANY (v_branch_ids));
+
+  -- Short window labels, generated here so the frontend never hardcodes
+  -- month names. 7d labels are date ranges; 3m/6m labels are month ranges.
+  v_label_7d_cur := to_char(v_7d_ago, 'DD Mon') || '–' || to_char(v_now, 'DD Mon');
+  v_label_7d_prev := to_char(v_7d_ago - interval '7 days', 'DD Mon') || '–' || to_char(v_7d_ago, 'DD Mon');
+  v_label_3m_cur := to_char(v_3m_start, 'Mon') || '–' || to_char(v_cur_month - interval '1 month', 'Mon');
+  v_label_3m_prev := to_char(v_3m_start - interval '3 months', 'Mon') || '–' || to_char(v_3m_start - interval '1 month', 'Mon');
+  v_label_6m_cur := to_char(v_6m_start, 'Mon') || '–' || to_char(v_cur_month - interval '1 month', 'Mon');
+  v_label_6m_prev := to_char(v_6m_start - interval '6 months', 'Mon') || '–' || to_char(v_6m_start - interval '1 month', 'Mon');
+
+  -- pct is NULL when the previous window is empty: the frontend shows
+  -- 'no earlier data' instead of a +100% fallback (the YoY revenue
+  -- figure's 100.0 fallback is exactly the artifact this avoids).
+  v_7d_pct := CASE WHEN v_7d_prev > 0 THEN ROUND((v_7d_cur - v_7d_prev)::numeric / v_7d_prev * 100, 1) ELSE NULL END;
+  v_7d_state := CASE WHEN v_7d_prev = 0 THEN 'no_data' WHEN v_7d_cur > v_7d_prev THEN 'up' WHEN v_7d_cur < v_7d_prev THEN 'down' ELSE 'flat' END;
+  v_3m_pct := CASE WHEN v_3m_prev > 0 THEN ROUND((v_3m_cur - v_3m_prev)::numeric / v_3m_prev * 100, 1) ELSE NULL END;
+  v_3m_state := CASE WHEN v_3m_prev = 0 THEN 'no_data' WHEN v_3m_cur > v_3m_prev THEN 'up' WHEN v_3m_cur < v_3m_prev THEN 'down' ELSE 'flat' END;
+  v_6m_pct := CASE WHEN v_6m_prev > 0 THEN ROUND((v_6m_cur - v_6m_prev)::numeric / v_6m_prev * 100, 1) ELSE NULL END;
+  v_6m_state := CASE WHEN v_6m_prev = 0 THEN 'no_data' WHEN v_6m_cur > v_6m_prev THEN 'up' WHEN v_6m_cur < v_6m_prev THEN 'down' ELSE 'flat' END;
+
   SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_series
     FROM (
       SELECT EXTRACT(YEAR FROM paid_at)::int AS year,
@@ -731,6 +794,25 @@ BEGIN
          ))
        GROUP BY EXTRACT(YEAR FROM paid_at), EXTRACT(MONTH FROM paid_at)
        ORDER BY year, month
+    ) r;
+
+  -- Monthly visit counts per IST calendar month, last 12 months.
+  -- generate_series keeps zero-visit months in the series (a plain
+  -- GROUP BY would drop them, leaving gaps in the chart). Month
+  -- extraction is in IST: m is an IST-midnight instant, and EXTRACT
+  -- in the session timezone (UTC) would attribute it to the previous
+  -- month.
+  SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) INTO v_visits_series
+    FROM (
+      SELECT EXTRACT(YEAR FROM (m AT TIME ZONE 'Asia/Kolkata'))::int AS year,
+             EXTRACT(MONTH FROM (m AT TIME ZONE 'Asia/Kolkata'))::int AS month,
+             COUNT(l._id)::int AS visits
+        FROM generate_series(v_12m_start, v_cur_month, interval '1 month') AS m
+        LEFT JOIN public.gym_usage_logs l
+          ON l.checkin_at >= m AND l.checkin_at < m + interval '1 month'
+         AND (v_branch_ids IS NULL OR l.branch_id = ANY (v_branch_ids))
+       GROUP BY m
+       ORDER BY m
     ) r;
 
   SELECT COALESCE(SUM(total_amount), 0) INTO v_month_rev FROM public.invoices
@@ -786,9 +868,24 @@ BEGIN
       'today', v_visits_today,
       'last_7_days', v_visits_7d,
       'last_3_months', v_visits_3m,
-      'last_6_months', v_visits_6m
+      'last_6_months', v_visits_6m,
+      'deltas', jsonb_build_object(
+        'last_7_days', jsonb_build_object(
+          'current', v_7d_cur, 'previous', v_7d_prev, 'pct', v_7d_pct,
+          'label_current', v_label_7d_cur, 'label_previous', v_label_7d_prev,
+          'state', v_7d_state),
+        'last_3_months', jsonb_build_object(
+          'current', v_3m_cur, 'previous', v_3m_prev, 'pct', v_3m_pct,
+          'label_current', v_label_3m_cur, 'label_previous', v_label_3m_prev,
+          'state', v_3m_state),
+        'last_6_months', jsonb_build_object(
+          'current', v_6m_cur, 'previous', v_6m_prev, 'pct', v_6m_pct,
+          'label_current', v_label_6m_cur, 'label_previous', v_label_6m_prev,
+          'state', v_6m_state)
+      )
     ),
     'yoy_chart_series', v_series,
+    'visits_monthly_series', v_visits_series,
     'recent_transactions', v_recent
   );
 END;

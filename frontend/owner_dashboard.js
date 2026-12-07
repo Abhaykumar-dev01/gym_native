@@ -339,10 +339,20 @@
         const yoySeries = Array.isArray(this.dashboardData.yoy_chart_series)
           ? this.dashboardData.yoy_chart_series
           : [];
+        const visitsSeries = this.dashboardData.visits_monthly_series;
 
         this.renderHeader(this.dashboardData);
         this.renderKpis(this.dashboardData, this.expiringData);
         this.renderYoYChart(yoySeries, 6);
+        // Monthly visits chart: only when the deployed RPC returns the
+        // series. An older RPC has no such field — hide the card so the
+        // panel renders exactly as before (no chart, no error).
+        if (Array.isArray(visitsSeries)) {
+          this.renderVisitsMonthlyChart(visitsSeries, 6);
+        } else {
+          const monthlyCard = document.getElementById('visits-monthly-card');
+          if (monthlyCard) monthlyCard.style.display = 'none';
+        }
         this.hydrateOverviewCards(this.dashboardData, this.expiringData, this.retentionData);
         this.hydrateOperationsCards(this.operationsData, this.dashboardData);
         this.hydrateMembersPanel(this.directoryData);
@@ -803,6 +813,29 @@
         }
       });
 
+      // Visit trend deltas: one pill under each row's bar for the 7d /
+      // 3m / 6m rows. No pill on 'today' (the day is incomplete, so any
+      // comparison would be wrong most of the morning). Defensive: if
+      // the deployed RPC predates the deltas field, nothing is added
+      // and the card renders exactly as before.
+      const deltas = visits.deltas || {};
+      const deltaKeys = {
+        'last 7 days': 'last_7_days',
+        '3 months': 'last_3_months',
+        '6 months': 'last_6_months'
+      };
+      perfPanel.querySelectorAll('.visit-delta-pill').forEach((el) => el.remove());
+      perfPanel.querySelectorAll('p, span, div').forEach((el) => {
+        if (el.children.length > 0) return;
+        const key = deltaKeys[el.textContent.trim().toLowerCase()];
+        if (!key || !deltas[key]) return;
+        const rowHeader = el.parentElement;
+        const track = rowHeader && rowHeader.nextElementSibling;
+        if (!track) return;
+        const pill = this.visitDeltaPill(deltas[key]);
+        if (pill) track.after(pill);
+      });
+
       const kpis = (this.dashboardData && this.dashboardData.kpis) || {};
       const yoyPct = Number(kpis.yoy_revenue_pct ?? kpis.monthly_revenue_growth_pct ?? 0);
       const currentMonthName = new Date().toLocaleString('default', { month: 'long' });
@@ -844,6 +877,101 @@
             '" style="width:100%; max-width:36px; height:' +
             heightPct +
             '%; background:#1d4ed8; border-radius:6px 6px 0 0;"></div>' +
+            '<span style="font-size:11px; color:#64748b;">' +
+            label +
+            '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+
+    // One trend pill for a visits row. Returns null when no pill
+    // should show (both windows zero). Never renders a +100% style
+    // fallback: state 'no_data' (previous window empty) shows grey
+    // 'no earlier data' text instead.
+    visitDeltaPill(d) {
+      const cur = Number(d.current || 0);
+      const prev = Number(d.previous || 0);
+      const state = String(d.state || '');
+      const labelCur = String(d.label_current || '');
+      const labelPrev = String(d.label_previous || '');
+      const labels = labelCur && labelPrev ? ' \u00b7 ' + labelCur + ' vs ' + labelPrev : '';
+      const counts = cur.toLocaleString('en-IN') + ' vs ' + prev.toLocaleString('en-IN');
+      let text = null;
+      let tone = 'grey';
+      if (state === 'no_data') {
+        if (cur <= 0) return null;
+        text = 'no earlier data' + (labelCur ? ' \u00b7 ' + labelCur : '');
+      } else if (state === 'up') {
+        tone = 'green';
+        text = '\u2191 ' + Math.abs(Number(d.pct || 0)).toFixed(1) + '% \u00b7 ' + counts + labels;
+      } else if (state === 'down') {
+        tone = 'red';
+        text = '\u2193 ' + Math.abs(Number(d.pct || 0)).toFixed(1) + '% \u00b7 ' + counts + labels;
+      } else {
+        // 'flat': current equals previous (both above zero).
+        text = '\u2192 0% \u00b7 ' + counts + labels;
+      }
+      const pill = document.createElement('div');
+      pill.className = 'visit-delta-pill';
+      pill.style.display = 'inline-block';
+      pill.style.marginTop = '8px';
+      pill.style.padding = '3px 10px';
+      pill.style.borderRadius = '999px';
+      pill.style.fontSize = '12px';
+      pill.style.fontWeight = '600';
+      pill.style.lineHeight = '1.5';
+      if (tone === 'green') {
+        pill.style.background = '#dcfce7';
+        pill.style.color = '#166534';
+      } else if (tone === 'red') {
+        pill.style.background = '#fee2e2';
+        pill.style.color = '#991b1b';
+      } else {
+        pill.style.background = '#f1f5f9';
+        pill.style.color = '#64748b';
+      }
+      pill.textContent = text;
+      return pill;
+    }
+
+    // Monthly visits bar chart, mirroring renderYoYChart: bars with
+    // the value on top and the month abbreviation below, 6m/12m
+    // toggle. The CURRENT month's bar is solid blue; earlier months
+    // are light blue. A zero-visit month still renders as a minimal
+    // 10% bar. Empty series shows the same 'no data yet' message
+    // style as renderYoYChart.
+    renderVisitsMonthlyChart(series, monthsLimit) {
+      const container = document.getElementById('visits-monthly-bars');
+      if (!container) return;
+
+      if (!Array.isArray(series) || series.length === 0) {
+        container.innerHTML =
+          '<div style="color:#64748b; font-size:13px;">No visits recorded yet for chart period.</div>';
+        return;
+      }
+
+      const sliced = series.slice(-monthsLimit);
+      const maxVisits = Math.max(...sliced.map((d) => Number(d.visits || 0)), 1);
+      const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const now = new Date();
+      const curYear = now.getFullYear();
+      const curMonth = now.getMonth() + 1;
+
+      container.innerHTML = sliced
+        .map((pt) => {
+          const v = Number(pt.visits || 0);
+          const heightPct = Math.max(10, Math.round((v / maxVisits) * 100));
+          const label = monthNames[(pt.month - 1) % 12];
+          const isCurrent = Number(pt.year) === curYear && Number(pt.month) === curMonth;
+          const color = isCurrent ? '#1d4ed8' : '#93c5fd';
+          return (
+            '<div style="display:flex; flex-direction:column; align-items:center; flex:1; height:100%; justify-content:flex-end; gap:6px;">' +
+            '<span style="font-size:11px; font-weight:600; color:#334155;">' + v.toLocaleString('en-IN') + '</span>' +
+            '<div title="' + v.toLocaleString('en-IN') + ' visits" style="width:100%; max-width:36px; height:' +
+            heightPct +
+            '%; background:' + color + '; border-radius:6px 6px 0 0;"></div>' +
             '<span style="font-size:11px; color:#64748b;">' +
             label +
             '</span>' +
@@ -1145,6 +1273,34 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
         this.renderYoYChart(this.dashboardData && this.dashboardData.yoy_chart_series, 12);
       });
     }
+      // 8b. Monthly visits chart toggles (12 months / 6 months).
+      // Bound by id: the YoY toggle finder matches buttons by text
+      // ('6m'/'12m'), so these buttons are labelled '6 months' /
+      // '12 months' and bound here directly. No '.active' CSS rule
+      // exists in the page (the YoY toggle's class is inert), so the
+      // active state is set with inline styles.
+      const vmBtn12m = document.getElementById('visits-monthly-12m-btn');
+      const vmBtn6m = document.getElementById('visits-monthly-6m-btn');
+      if (vmBtn12m && vmBtn6m) {
+        const setMonthlyToggle = (activeBtn, inactiveBtn) => {
+          activeBtn.style.background = 'var(--secondary)';
+          activeBtn.style.color = 'var(--secondary-foreground)';
+          inactiveBtn.style.background = 'transparent';
+          inactiveBtn.style.color = 'var(--muted-foreground)';
+        };
+        setMonthlyToggle(vmBtn6m, vmBtn12m);
+        vmBtn6m.addEventListener('click', (e) => {
+          e.preventDefault();
+          setMonthlyToggle(vmBtn6m, vmBtn12m);
+          this.renderVisitsMonthlyChart(this.dashboardData && this.dashboardData.visits_monthly_series, 6);
+        });
+        vmBtn12m.addEventListener('click', (e) => {
+          e.preventDefault();
+          setMonthlyToggle(vmBtn12m, vmBtn6m);
+          this.renderVisitsMonthlyChart(this.dashboardData && this.dashboardData.visits_monthly_series, 12);
+        });
+      }
+
       // 9. Expiring Renewals CSV export
       const exportBtn = findButton(['export-btn', 'owner_export_btn'], 'export');
       if (exportBtn) {
