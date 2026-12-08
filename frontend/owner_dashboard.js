@@ -2506,17 +2506,5 @@ await this.loadAllMetrics();
 
 document.addEventListener('DOMContentLoaded', () => {
 new PulseFitOwnerDashboard();
-
-// Sticky header turns smoky white with blue text once you scroll (laptop
-// only — the CSS is wrapped in the lg media query). Toggled here because
-// there is no CSS-only way to detect scroll.
-const ownerHeader = document.querySelector('header.owner-header');
-if (ownerHeader) {
-  const onOwnerHeaderScroll = () => {
-    ownerHeader.classList.toggle('owner-header--scrolled', window.scrollY > 10);
-  };
-  window.addEventListener('scroll', onOwnerHeaderScroll, { passive: true });
-  onOwnerHeaderScroll();
-}
 });
 })();
