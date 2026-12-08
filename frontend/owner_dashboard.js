@@ -451,47 +451,83 @@
         const membersList = Array.isArray(directory.members) ? directory.members : [];
 
         if (tbody) {
+          // Build the desktop table rows and the mobile cards from the same
+          // member data. The table shows on md+ screens; the cards are the
+          // phone layout (see #members-cards in the HTML).
+          const rows = [];
+          const cards = [];
+          membersList.forEach((m) => {
+            const name = this.escapeHtml(m.full_name || 'Member');
+            const code = this.escapeHtml(m.member_code || '');
+            const plan = this.escapeHtml(m.plan_name || 'Standard Plan');
+            const lastVisit = this.formatLastVisit(m.last_checkin_at);
+            const memberId = this.escapeHtml(m._id);
+            const membershipId = this.escapeHtml(m.membership_id || '');
+
+            const isExpired =
+              (m.membership_status && m.membership_status === 'expired') ||
+              (m.expiry_date && new Date(m.expiry_date) <= now);
+            const isInactive = !m.last_checkin_at || new Date(m.last_checkin_at) < cutoff14d;
+
+            let statusHtml;
+            if (isExpired) {
+              statusHtml = `<button type="button" class="follow-up-btn rounded-full border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700" data-action="expired" data-member-id="${memberId}" data-member-name="${name}" data-membership-id="${membershipId}">Expired</button>`;
+            } else if (isInactive) {
+              statusHtml = `<button type="button" class="follow-up-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-action="followup" data-member-id="${memberId}" data-member-name="${name}" data-membership-id="${membershipId}">Follow up</button>`;
+            } else {
+              statusHtml = `<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>`;
+            }
+
+            // N1: re-issue the member's registration (login) OTP
+            // — same pill styling as the follow-up action, on
+            // every member row. Handled by the delegated
+            // .reissue-otp-btn click in bindActions (§7).
+            const otpHtml =
+              `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${memberId}" data-member-name="${name}">Re-issue OTP</button>`;
+
+            const photoSpan = `<span class="member-photo inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary align-middle text-xs font-bold" style="margin-right:8px;vertical-align:middle;" data-member-id="${memberId}" data-member-name="${this.escapeHtml(m.full_name || 'Member')}" data-has-photo="${m.photo_path ? '1' : ''}"></span>`;
+            const photoSpanCard = `<span class="member-photo inline-flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-sm font-bold" data-member-id="${memberId}" data-member-name="${this.escapeHtml(m.full_name || 'Member')}" data-has-photo="${m.photo_path ? '1' : ''}"></span>`;
+
+            rows.push(
+              '<tr class="border-t border-border">' +
+              `<td class="py-3.5 pr-4 font-medium">${photoSpan}${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
+              `<td class="py-3.5 pr-4 text-sm">${plan}</td>` +
+              `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${lastVisit}</td>` +
+              `<td class="py-3.5"><div class="flex flex-wrap items-center gap-2">${statusHtml}${otpHtml}</div></td>` +
+              '</tr>'
+            );
+
+            cards.push(
+              '<article class="rounded-xl border border-border bg-card p-4">' +
+              '<div class="flex items-center gap-3">' +
+              photoSpanCard +
+              '<div class="min-w-0 flex-1">' +
+              `<p class="truncate font-semibold">${name}</p>` +
+              `<p class="mt-0.5 truncate text-xs text-muted-foreground">(${code})</p>` +
+              '</div>' +
+              `<div class="shrink-0">${statusHtml}</div>` +
+              '</div>' +
+              '<div class="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3">' +
+              '<div class="min-w-0">' +
+              `<p class="truncate text-sm font-medium">${plan}</p>` +
+              `<p class="mt-0.5 truncate text-xs text-muted-foreground">Last visit ${lastVisit}</p>` +
+              '</div>' +
+              otpHtml +
+              '</div>' +
+              '</article>'
+            );
+          });
+
           tbody.innerHTML = membersList.length === 0
             ? '<tr><td colspan="4" class="py-4 text-sm text-muted-foreground">No members found.</td></tr>'
-            : membersList
-                .map((m) => {
-                  const name = this.escapeHtml(m.full_name || 'Member');
-                  const code = this.escapeHtml(m.member_code || '');
-                  const plan = this.escapeHtml(m.plan_name || 'Standard Plan');
-                  const lastVisit = this.formatLastVisit(m.last_checkin_at);
+            : rows.join('');
 
-                  const isExpired =
-                    (m.membership_status && m.membership_status === 'expired') ||
-                    (m.expiry_date && new Date(m.expiry_date) <= now);
-                  const isInactive = !m.last_checkin_at || new Date(m.last_checkin_at) < cutoff14d;
-
-                  let actionHtml;
-                  if (isExpired) {
-                    actionHtml = `<button type="button" class="follow-up-btn rounded-full border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700" data-action="expired" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}" data-membership-id="${this.escapeHtml(m.membership_id || '')}">Expired</button>`;
-                  } else if (isInactive) {
-                    actionHtml = `<button type="button" class="follow-up-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-action="followup" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}" data-membership-id="${this.escapeHtml(m.membership_id || '')}">Follow up</button>`;
-                  } else {
-                    actionHtml = `<span class="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-accent-foreground">Active</span>`;
-                  }
-
-                  // N1: re-issue the member's registration (login) OTP
-                  // — same pill styling as the follow-up action, on
-                  // every member row. Handled by the delegated
-                  // .reissue-otp-btn click in bindActions (§7).
-                  actionHtml +=
-                    `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
-
-
-                  return (
-                    '<tr class="border-t border-border">' +
-                    `<td class="py-3.5 pr-4 font-medium"><span class="member-photo inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary align-middle text-xs font-bold" style="margin-right:8px;vertical-align:middle;" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${this.escapeHtml(m.full_name || 'Member')}" data-has-photo="${m.photo_path ? '1' : ''}"></span>${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
-                    `<td class="py-3.5 pr-4 text-sm">${plan}</td>` +
-                    `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${lastVisit}</td>` +
-                    `<td class="py-3.5"><div class="flex flex-wrap items-center gap-2">${actionHtml}</div></td>` +
-                    '</tr>'
-                  );
-                })
-                .join('');
+          const cardsEl = document.getElementById('members-cards');
+          if (cardsEl) {
+            cardsEl.innerHTML = membersList.length === 0
+              ? '<p class="py-4 text-sm text-muted-foreground">No members found.</p>'
+              : cards.join('');
+          }
         }
       }
 
