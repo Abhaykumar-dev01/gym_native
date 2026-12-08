@@ -479,7 +479,6 @@
                   // every member row. Handled by the delegated
                   // .reissue-otp-btn click in bindActions (§7).
                   actionHtml +=
-                    ' ' +
                     `<button type="button" class="reissue-otp-btn rounded-full border border-border bg-secondary px-3 py-1 text-xs font-semibold" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${name}">Re-issue OTP</button>`;
 
 
@@ -488,7 +487,7 @@
                     `<td class="py-3.5 pr-4 font-medium"><span class="member-photo inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary align-middle text-xs font-bold" style="margin-right:8px;vertical-align:middle;" data-member-id="${this.escapeHtml(m._id)}" data-member-name="${this.escapeHtml(m.full_name || 'Member')}" data-has-photo="${m.photo_path ? '1' : ''}"></span>${name} <span class="text-xs text-muted-foreground">(${code})</span></td>` +
                     `<td class="py-3.5 pr-4 text-sm">${plan}</td>` +
                     `<td class="py-3.5 pr-4 text-sm text-muted-foreground">${lastVisit}</td>` +
-                    `<td class="py-3.5">${actionHtml}</td>` +
+                    `<td class="py-3.5"><div class="flex flex-wrap items-center gap-2">${actionHtml}</div></td>` +
                     '</tr>'
                   );
                 })
