@@ -255,6 +255,10 @@
     selectOwnerTab(tab) {
       if (!tab) return;
 
+      // A new tab should always open from the top, not from wherever the
+      // previous tab was scrolled to.
+      window.scrollTo(0, 0);
+
       document.querySelectorAll('.owner-panel').forEach((panel) => {
         const isSelected = panel.getAttribute('data-owner-panel') === tab;
         panel.classList.toggle('hidden', !isSelected);
