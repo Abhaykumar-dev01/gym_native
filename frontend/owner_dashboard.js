@@ -764,7 +764,15 @@
       const comparedWeekday = kpis.compared_weekday || 'last week';
       const newThisMonth = Number(kpis.new_this_month || 0);
       const completedOnboarding = Number(kpis.completed_onboarding || 0);
-      const atRiskCount = Number(kpis.at_risk_count || 0);
+      // At-risk = active membership AND no visit in the last 14 days.
+      // Computed from the directory, so it never includes members whose
+      // membership has expired but whose status label has not flipped yet.
+      const cutoff14d = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+      const dirMembers = Array.isArray(directory.members) ? directory.members : [];
+      const atRiskCount = dirMembers.filter(
+        (m) => !this.isMemberExpired(m) && (!m.last_checkin_at || new Date(m.last_checkin_at) < cutoff14d)
+      ).length;
+      const expiredCount = dirMembers.filter((m) => this.isMemberExpired(m)).length;
 
       panel.querySelectorAll('p, span, div, h2, h3').forEach((el) => {
         if (el.children.length > 0) return;
@@ -783,12 +791,13 @@
           el.textContent = atRiskCount.toLocaleString('en-IN');
         }
       });
+      const expiredEl = document.getElementById('expired-count');
+      if (expiredEl) expiredEl.textContent = expiredCount.toLocaleString('en-IN');
     }
 
     // Members stat cards: show a clean list of the members behind a card.
-    // All three lists come from data already loaded on the dashboard -
-    // the member directory (today / this month) and the retention alerts
-    // (at-risk). No extra fetch.
+    // All lists come from data already loaded on the dashboard - the
+    // member directory. No extra fetch.
     showMemberList(kind) {
       const panel = document.getElementById('member-list-panel');
       const rowsEl = document.getElementById('member-list-rows');
@@ -827,17 +836,28 @@
           'Joined ' + new Date(m.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
       } else if (kind === 'at-risk') {
         title = 'At-risk members';
-        const atRisk = (this.retentionData && this.retentionData.at_risk_members) || [];
-        const byId = {};
-        members.forEach((m) => { byId[m._id] = m; });
-        list = atRisk
-          .map((r) => byId[r._id] || r)
+        // Active membership AND no visit in the last 14 days. Members
+        // whose membership has expired are never listed here, even if
+        // their status label has not flipped yet.
+        const cutoff14d = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+        list = members
+          .filter((m) => !this.isMemberExpired(m) && (!m.last_checkin_at || new Date(m.last_checkin_at) < cutoff14d))
           .sort((a, b) => {
             const ta = a.last_checkin_at ? new Date(a.last_checkin_at).getTime() : 0;
             const tb = b.last_checkin_at ? new Date(b.last_checkin_at).getTime() : 0;
             return ta - tb;
           });
         detailFor = (m) => m.last_checkin_at ? 'Last visit ' + this.formatLastVisit(m.last_checkin_at) : 'Never visited';
+      } else if (kind === 'expired') {
+        title = 'Expired members';
+        list = members
+          .filter((m) => this.isMemberExpired(m))
+          .sort((a, b) => {
+            const ta = a.expiry_date ? new Date(a.expiry_date).getTime() : 0;
+            const tb = b.expiry_date ? new Date(b.expiry_date).getTime() : 0;
+            return tb - ta;
+          });
+        detailFor = (m) => m.expiry_date ? 'Expired ' + this.formatShortDate(m.expiry_date) : 'Expired';
       } else {
         return;
       }
@@ -1101,7 +1121,7 @@
           return (
             '<div style="display:flex; flex-direction:column; align-items:center; flex:1; height:100%; justify-content:flex-end; gap:6px;">' +
             '<span style="font-size:11px; font-weight:600; color:#334155;">' + v.toLocaleString('en-IN') + '</span>' +
-            '<div title="' + v.toLocaleString('en-IN') + ' visits" style="width:100%; max-width:36px; height:' +
+            '<div title="' + v.toLocaleString('en-IN') + ' visits" style="width:100%; max-width:48px; height:' +
             heightPct +
             '%; background:' + color + '; border-radius:6px 6px 0 0;"></div>' +
             '<span style="font-size:11px; color:#64748b;">' +
@@ -1947,6 +1967,9 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
     fillMemberPhotos() {
       const spans = document.querySelectorAll('.member-photo');
       spans.forEach((span) => {
+        // Skip circles already filled (e.g. directory rows) so opening a
+        // member list never stacks a second photo into the same circle.
+        if (span.querySelector('img')) return;
         const memberId = span.getAttribute('data-member-id') || '';
         const name = span.getAttribute('data-member-name') || 'Member';
         const hasPhoto = span.getAttribute('data-has-photo') === '1';
