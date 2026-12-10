@@ -785,6 +785,99 @@
       });
     }
 
+    // Members stat cards: show a clean list of the members behind a card.
+    // All three lists come from data already loaded on the dashboard -
+    // the member directory (today / this month) and the retention alerts
+    // (at-risk). No extra fetch.
+    showMemberList(kind) {
+      const panel = document.getElementById('member-list-panel');
+      const rowsEl = document.getElementById('member-list-rows');
+      const titleEl = document.getElementById('member-list-title');
+      const subEl = document.getElementById('member-list-subtitle');
+      if (!panel || !rowsEl || !titleEl || !subEl) return;
+
+      const members = Array.isArray(this.directoryData && this.directoryData.members)
+        ? this.directoryData.members
+        : [];
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const thisYear = now.getFullYear();
+      const thisMonth = now.getMonth();
+
+      let title = '';
+      let list = [];
+      let detailFor = null;
+
+      if (kind === 'checked-in-today') {
+        title = 'Checked in today';
+        list = members
+          .filter((m) => m.last_checkin_at && new Date(m.last_checkin_at) >= startOfToday)
+          .sort((a, b) => new Date(b.last_checkin_at) - new Date(a.last_checkin_at));
+        detailFor = (m) => this.formatLastVisit(m.last_checkin_at);
+      } else if (kind === 'new-this-month') {
+        title = 'New this month';
+        list = members
+          .filter((m) => {
+            if (!m.created_at) return false;
+            const d = new Date(m.created_at);
+            return d.getFullYear() === thisYear && d.getMonth() === thisMonth;
+          })
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+        detailFor = (m) =>
+          'Joined ' + new Date(m.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+      } else if (kind === 'at-risk') {
+        title = 'At-risk members';
+        const atRisk = (this.retentionData && this.retentionData.at_risk_members) || [];
+        const byId = {};
+        members.forEach((m) => { byId[m._id] = m; });
+        list = atRisk
+          .map((r) => byId[r._id] || r)
+          .sort((a, b) => {
+            const ta = a.last_checkin_at ? new Date(a.last_checkin_at).getTime() : 0;
+            const tb = b.last_checkin_at ? new Date(b.last_checkin_at).getTime() : 0;
+            return ta - tb;
+          });
+        detailFor = (m) => m.last_checkin_at ? 'Last visit ' + this.formatLastVisit(m.last_checkin_at) : 'Never visited';
+      } else {
+        return;
+      }
+
+      titleEl.textContent = title;
+      subEl.textContent = list.length + (list.length === 1 ? ' member' : ' members');
+      if (list.length === 0) {
+        rowsEl.innerHTML = '<p class="py-6 text-center text-sm text-muted-foreground">No members in this list.</p>';
+      } else {
+        rowsEl.innerHTML = list.map((m) => {
+          const name = this.escapeHtml(m.full_name || 'Member');
+          const code = this.escapeHtml(m.member_code || '');
+          const plan = m.plan_name ? this.escapeHtml(m.plan_name) : '';
+          const memberId = this.escapeHtml(m._id || '');
+          const detail = this.escapeHtml(detailFor(m));
+          const photoSpan = `<span class="member-photo inline-flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-sm font-bold" data-member-id="${memberId}" data-member-name="${name}" data-has-photo="${m.photo_path ? '1' : ''}"></span>`;
+          const sub = plan ? `(${code}) \u00b7 ${plan}` : `(${code})`;
+          return (
+            '<div class="flex items-center gap-3 py-3">' +
+            photoSpan +
+            '<div class="min-w-0 flex-1">' +
+            `<p class="truncate font-semibold">${name}</p>` +
+            `<p class="mt-0.5 truncate text-xs text-muted-foreground">${sub}</p>` +
+            '</div>' +
+            `<p class="shrink-0 text-sm text-muted-foreground">${detail}</p>` +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      panel.classList.remove('hidden');
+      this.fillMemberPhotos();
+      panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    hideMemberList() {
+      const panel = document.getElementById('member-list-panel');
+      if (panel) panel.classList.add('hidden');
+    }
+
     formatLastVisit(dateVal) {
       if (!dateVal) return 'Never';
       const dt = new Date(dateVal);
@@ -1124,6 +1217,12 @@ this.setText('latest-inv-amount', '₹' + Number(latest.total_amount || 0).toLoc
       container.innerHTML = cards + addPlanBtnHtml;
     }
     bindActions() {
+      // Members stat cards: tap one to open a clean list of those members.
+      document.querySelectorAll('[data-member-list]').forEach((card) => {
+        card.addEventListener('click', () => this.showMemberList(card.getAttribute('data-member-list')));
+      });
+      const memberListClose = document.getElementById('member-list-close');
+      if (memberListClose) memberListClose.addEventListener('click', () => this.hideMemberList());
       const findButton = (ids, labelMatch) => {
         for (let i = 0; i < ids.length; i++) {
           const byId = document.getElementById(ids[i]);
